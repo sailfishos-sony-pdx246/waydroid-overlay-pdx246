@@ -1,0 +1,128 @@
+From d0f323531bd585ffa07e60ce985947de89521573 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <noreply@anthropic.com>
+Date: Tue, 24 Nov 2026 22:55:47 +0200
+Subject: [PATCH 17/21] hwcomposer: buffer format and size from the gralloc
+ mapper
+
+SurfaceFlinger's hints (setLayerHandleInfo) are sent for a position in
+the layer stack only when that layer's geometry is written, and only if
+it has a buffer then. A video layer made before its first frame got no
+hint, or the hint of the layer that was at its position before: its
+wayland buffer was made with the wrong format (a white video tile), and
+the alien window was not composed for it.
+
+Take each buffer's format, size and stride from the gralloc mapper,
+cached by handle and buffer id; SurfaceFlinger's stride is kept when its
+hint is for this buffer.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit d02e22eab5a851d3c6e1cbf36b02762f91ee5fa6)
+---
+ hwcomposer/gralloc_handler.cpp    | 49 +++++++++++++++++++++++++++++++
+ hwcomposer/modes/multi-window.cpp |  5 ++--
+ hwcomposer/wayland-hwc.h          |  4 +++
+ 3 files changed, 56 insertions(+), 2 deletions(-)
+
+diff --git a/hwcomposer/gralloc_handler.cpp b/hwcomposer/gralloc_handler.cpp
+index d2b405e..c7abf48 100644
+--- a/hwcomposer/gralloc_handler.cpp
++++ b/hwcomposer/gralloc_handler.cpp
+@@ -216,8 +216,57 @@ std::unique_ptr<buffer> create_android_wl_buffer(display *display, const buffer_
+ }
+ 
+ namespace {
++// A buffer's format, size and stride as its allocator describes it.
++// SurfaceFlinger's hints (setLayerHandleInfo) are sent for a layer's
++// position in the stack only when its geometry is written, and only if it
++// has a buffer then: a video layer made before its first frame gets none,
++// or the hint of the layer that was at its position before.
++bool get_mapper_metadata(display *display, buffer_handle_t handle, buffer_metadata *out) {
++    auto &mapper = android::GraphicBufferMapper::get();
++    uint64_t id = 0;
++    if (mapper.getBufferId(handle, &id) != android::OK)
++        return false;
++    auto &cache = display->mapper_metadata;
++    auto it = cache.find(handle);
++    if (it != cache.end() && it->second.first == id) {
++        *out = it->second.second;
++        return true;
++    }
++
++    uint64_t width = 0, height = 0;
++    android::ui::PixelFormat format;
++    if (mapper.getWidth(handle, &width) != android::OK
++        || mapper.getHeight(handle, &height) != android::OK
++        || mapper.getPixelFormatRequested(handle, &format) != android::OK)
++        return false;
++    uint32_t pixel_stride = static_cast<uint32_t>(width);
++    std::vector<android::ui::PlaneLayout> planes;
++    if (mapper.getPlaneLayouts(handle, &planes) == android::OK && !planes.empty()
++        && planes[0].sampleIncrementInBits >= 8)
++        pixel_stride = planes[0].strideInBytes / (planes[0].sampleIncrementInBits / 8);
++
++    if (cache.size() > 256)
++        cache.clear();
++    buffer_metadata metadata = {static_cast<uint32_t>(height), static_cast<uint32_t>(width),
++                                pixel_stride, static_cast<uint32_t>(format)};
++    cache[handle] = {id, metadata};
++    *out = metadata;
++    return true;
++}
++
+ buffer_metadata get_buffer_metadata_generic(display *display, hwc_layer_1_t *layer, size_t pos) {
+     uint32_t format, pixel_stride, width, height;
++    if (layer->compositionType != HWC_FRAMEBUFFER_TARGET && layer->handle) {
++        buffer_metadata metadata;
++        if (get_mapper_metadata(display, layer->handle, &metadata)) {
++            // SurfaceFlinger's stride when its hint is for this buffer
++            const auto &hint = display->layer_handles_ext[pos];
++            if (hint.format == metadata.format && hint.width == metadata.width
++                && hint.height == metadata.height && hint.stride)
++                metadata.pixel_stride = hint.stride;
++            return metadata;
++        }
++    }
+     if (layer->compositionType == HWC_FRAMEBUFFER_TARGET) {
+         format = display->target_layer_handle_ext.format;
+         pixel_stride = display->target_layer_handle_ext.stride;
+diff --git a/hwcomposer/modes/multi-window.cpp b/hwcomposer/modes/multi-window.cpp
+index 9b4b94f..3eec0c2 100644
+--- a/hwcomposer/modes/multi-window.cpp
++++ b/hwcomposer/modes/multi-window.cpp
+@@ -91,7 +91,6 @@ bool multi_window_mode::can_handle_layer(const hwc_layer_1& layer) {
+ // covers also draw only a window's own surface, not its subsurfaces.
+ static bool shown_by_compositor(uint32_t format) {
+     switch (format) {
+-    case 0: // not reported: an RGB layer without a buffer change
+     case HAL_PIXEL_FORMAT_RGBA_8888:
+     case HAL_PIXEL_FORMAT_RGBX_8888:
+     case HAL_PIXEL_FORMAT_RGB_888:
+@@ -159,7 +158,9 @@ void multi_window_mode::choose_composed_layers(waydroid_hwc_composer_device_1 *p
+         if (!top)
+             continue;
+         in_top[i] = true;
+-        if (!shown_by_compositor(pdev->display->layer_handles_ext[i].format))
++        const auto metadata = pdev->gralloc_handler.get_buffer_metadata(
++            pdev->display, &contents->hwLayers[i], i);
++        if (!shown_by_compositor(metadata.format))
+             needed = true;
+     }
+     if (!needed)
+diff --git a/hwcomposer/wayland-hwc.h b/hwcomposer/wayland-hwc.h
+index 41cb8ab..413c989 100644
+--- a/hwcomposer/wayland-hwc.h
++++ b/hwcomposer/wayland-hwc.h
+@@ -399,6 +399,10 @@ struct display {
+     std::map<uint32_t, struct handleExt> layer_handles_ext;
+     struct handleExt target_layer_handle_ext;
+     std::unordered_map<buffer_handle_t, std::unique_ptr<buffer>> buffer_map;
++    // Each buffer's own description from the gralloc mapper, by handle, with
++    // the buffer's id to notice a handle reused for another buffer
++    // (gralloc_handler.cpp)
++    std::unordered_map<buffer_handle_t, std::pair<uint64_t, buffer_metadata>> mapper_metadata;
+     std::array<uint8_t, 239> keysDown;
+ 
+     std::unique_ptr<cursor_handler> cursor_handler;
+-- 
+2.53.0
+

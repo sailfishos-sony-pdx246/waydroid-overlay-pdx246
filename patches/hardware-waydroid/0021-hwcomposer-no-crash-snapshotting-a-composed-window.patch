@@ -1,0 +1,100 @@
+From 5d19dceaf94110c290eb9b06ca5819fe1a836be8 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <noreply@anthropic.com>
+Date: Tue, 24 Nov 2026 23:56:31 +0200
+Subject: [PATCH 21/21] hwcomposer: no crash snapshotting a composed window
+
+The snapshot of a window whose last frame was SurfaceFlinger's client
+target took that buffer's size from SurfaceFlinger's hints, which it
+does not always send for the client target: a shared memory buffer of
+size 0, mmap failed, and its destructor destroyed a null wl_buffer
+(SIGSEGV in the composer, Android restarted to its fallback home).
+
+The client target is described by the gralloc mapper too, like the
+layers; a shared memory buffer that cannot be made is refused before
+mapping, and the buffer destructor accepts a buffer that was never made.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 34d4231f8ccdafa722c78fe90c8b8c796c01f1e6)
+---
+ hwcomposer/gralloc_handler.cpp | 12 ++++++++++--
+ hwcomposer/wayland-hwc.cpp     |  5 +++--
+ hwcomposer/wayland-hwc.h       |  4 ++--
+ 3 files changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/hwcomposer/gralloc_handler.cpp b/hwcomposer/gralloc_handler.cpp
+index c7abf48..847e4f2 100644
+--- a/hwcomposer/gralloc_handler.cpp
++++ b/hwcomposer/gralloc_handler.cpp
+@@ -83,11 +83,18 @@ std::unique_ptr<buffer> create_shm_wl_buffer(display *display, const buffer_meta
+     auto shm_format = ConvertHalFormatToShm(metadata.format);
+     assert(shm_format >= 0);
+ 
++    if (size <= 0 || shm_format == static_cast<uint32_t>(-EINVAL)) {
++        ALOGE("No shared memory buffer for %ux%u, format %u", metadata.width, metadata.height,
++              metadata.format);
++        return nullptr;
++    }
++
+     int fd = syscall(SYS_memfd_create, "buffer", MFD_ALLOW_SEALING);
+     ftruncate(fd, size);
+     buf->shm_data = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+     if (buf->shm_data == MAP_FAILED) {
+         ALOGE("mmap failed");
++        buf->shm_data = nullptr;
+         close(fd);
+         return nullptr;
+     }
+@@ -256,11 +263,12 @@ bool get_mapper_metadata(display *display, buffer_handle_t handle, buffer_metada
+ 
+ buffer_metadata get_buffer_metadata_generic(display *display, hwc_layer_1_t *layer, size_t pos) {
+     uint32_t format, pixel_stride, width, height;
+-    if (layer->compositionType != HWC_FRAMEBUFFER_TARGET && layer->handle) {
++    if (layer->handle) {
+         buffer_metadata metadata;
+         if (get_mapper_metadata(display, layer->handle, &metadata)) {
+             // SurfaceFlinger's stride when its hint is for this buffer
+-            const auto &hint = display->layer_handles_ext[pos];
++            const auto &hint = layer->compositionType == HWC_FRAMEBUFFER_TARGET
++                ? display->target_layer_handle_ext : display->layer_handles_ext[pos];
+             if (hint.format == metadata.format && hint.width == metadata.width
+                 && hint.height == metadata.height && hint.stride)
+                 metadata.pixel_stride = hint.stride;
+diff --git a/hwcomposer/wayland-hwc.cpp b/hwcomposer/wayland-hwc.cpp
+index 112d8f7..7a731aa 100644
+--- a/hwcomposer/wayland-hwc.cpp
++++ b/hwcomposer/wayland-hwc.cpp
+@@ -85,8 +85,9 @@ using ::android::hardware::hidl_string;
+ struct buffer;
+ 
+ buffer::~buffer() {
+-    wl_buffer_destroy(wl_buffer);
+-    if (isShm)
++    if (wl_buffer)
++        wl_buffer_destroy(wl_buffer);
++    if (isShm && shm_data)
+         munmap(shm_data, size);
+ }
+ 
+diff --git a/hwcomposer/wayland-hwc.h b/hwcomposer/wayland-hwc.h
+index 65b343e..b58e71e 100644
+--- a/hwcomposer/wayland-hwc.h
++++ b/hwcomposer/wayland-hwc.h
+@@ -125,13 +125,13 @@ constexpr bool operator!=(const buffer_metadata &lhs, const buffer_metadata &rhs
+ }
+ 
+ struct buffer {
+-    struct wl_buffer *wl_buffer;
++    struct wl_buffer *wl_buffer = nullptr;
+ 
+     buffer_handle_t handle;
+     buffer_metadata metadata;
+ 
+     bool isShm;
+-    void *shm_data;
++    void *shm_data = nullptr;
+     int size;
+ 
+     ~buffer();
+-- 
+2.53.0
+

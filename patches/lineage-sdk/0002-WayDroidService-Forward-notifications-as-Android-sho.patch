@@ -1,0 +1,178 @@
+From ac0306a414d10e3cbeefa195c88a6e33d6d2b23a Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <noreply@anthropic.com>
+Date: Tue, 24 Nov 2026 09:29:36 +0200
+Subject: [PATCH 2/2] WayDroidService: Forward notifications as Android shows
+ them
+
+The title and text were read with Bundle.getString(), but apps post
+them as CharSequences (styled text), so most notifications reached the
+host with an empty body. Read them as CharSequences, and forward what
+Android shows expanded: a conversation's latest messages (with their
+senders in group conversations), the big text or the inbox lines.
+Leave out a group's summary while its notifications are there, as it
+repeats them. Map message notifications to the im.received category
+and silent channels to low urgency.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I60c72c3e6b2f8a961c0d721ce930a663860ea5ed
+---
+ .../platform/internal/WayDroidService.java    | 109 +++++++++++++++++-
+ 1 file changed, 105 insertions(+), 4 deletions(-)
+
+diff --git a/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java b/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
+index e40c66b..89191c7 100644
+--- a/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
++++ b/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
+@@ -30,7 +30,9 @@ import android.content.pm.PackageInstaller;
+ import android.content.pm.PackageManager;
+ import android.content.pm.PackageManager.NameNotFoundException;
+ import android.content.pm.ResolveInfo;
++import android.os.Bundle;
+ import android.os.IBinder;
++import android.os.Parcelable;
+ import android.os.RemoteException;
+ import android.os.SystemProperties;
+ import android.os.UserHandle;
+@@ -257,6 +259,9 @@ public class WayDroidService extends LineageSystemService {
+         mNotificationIdMap.clear();
+         mNotificationActionsMap.clear();
+         mSystemNotificationListener = new NotificationListenerService() {
++            // Messages of a conversation shown on the host, newest last
++            private static final int MAX_MESSAGES = 5;
++
+             private INotifications.ImageData getImageData(Notification notification) {
+                 Icon icon = notification.getLargeIcon();
+                 if (icon == null) {
+@@ -289,6 +294,92 @@ public class WayDroidService extends LineageSystemService {
+                 return imageData;
+             }
+ 
++            // Texts are CharSequences (styled), not Strings
++            private String extraText(Bundle extras, String key) {
++                CharSequence text = extras.getCharSequence(key);
++                return text != null ? text.toString() : "";
++            }
++
++            private String notificationTitle(Notification notification) {
++                Bundle extras = notification.extras;
++                String conversation = extraText(extras, Notification.EXTRA_CONVERSATION_TITLE);
++                if (!conversation.isEmpty())
++                    return conversation;
++                String title = extraText(extras, Notification.EXTRA_TITLE_BIG);
++                return !title.isEmpty() ? title : extraText(extras, Notification.EXTRA_TITLE);
++            }
++
++            // What Android shows expanded: a conversation's latest messages
++            // with their senders, the big text, the inbox lines or the text
++            private String notificationBody(Notification notification) {
++                Bundle extras = notification.extras;
++                Parcelable[] parcels = extras.getParcelableArray(Notification.EXTRA_MESSAGES);
++                if (parcels != null && parcels.length > 0) {
++                    List<Notification.MessagingStyle.Message> messages =
++                            Notification.MessagingStyle.Message.getMessagesFromBundleArray(parcels);
++                    boolean group = extras.getBoolean(Notification.EXTRA_IS_GROUP_CONVERSATION);
++                    StringBuilder body = new StringBuilder();
++                    int first = Math.max(0, messages.size() - MAX_MESSAGES);
++                    for (int i = first; i < messages.size(); i++) {
++                        Notification.MessagingStyle.Message message = messages.get(i);
++                        CharSequence text = message.getText();
++                        if (text == null)
++                            continue;
++                        if (body.length() > 0)
++                            body.append('\n');
++                        CharSequence sender = message.getSenderPerson() != null
++                                ? message.getSenderPerson().getName() : message.getSender();
++                        if (group && sender != null)
++                            body.append(sender).append(": ");
++                        body.append(text);
++                    }
++                    if (body.length() > 0)
++                        return body.toString();
++                }
++                String big = extraText(extras, Notification.EXTRA_BIG_TEXT);
++                if (!big.isEmpty())
++                    return big;
++                CharSequence[] lines = extras.getCharSequenceArray(Notification.EXTRA_TEXT_LINES);
++                if (lines != null && lines.length > 0) {
++                    StringBuilder body = new StringBuilder();
++                    for (CharSequence line : lines) {
++                        if (body.length() > 0)
++                            body.append('\n');
++                        body.append(line);
++                    }
++                    return body.toString();
++                }
++                return extraText(extras, Notification.EXTRA_TEXT);
++            }
++
++            private boolean hasGroupChildren(StatusBarNotification summary) {
++                StatusBarNotification[] active;
++                try {
++                    active = getActiveNotifications();
++                } catch (RuntimeException e) {
++                    return false;
++                }
++                if (active == null)
++                    return false;
++                for (StatusBarNotification sbn : active) {
++                    if (sbn.getPackageName().equals(summary.getPackageName())
++                            && sbn.getGroupKey().equals(summary.getGroupKey())
++                            && (sbn.getNotification().flags & Notification.FLAG_GROUP_SUMMARY) == 0)
++                        return true;
++                }
++                return false;
++            }
++
++            // The channel's importance: silent ones are low
++            private byte notificationUrgency(StatusBarNotification sbn) {
++                Ranking ranking = new Ranking();
++                RankingMap map = getCurrentRanking();
++                if (map == null || !map.getRanking(sbn.getKey(), ranking))
++                    return INotifications.Urgency.NORMAL;
++                return ranking.getImportance() <= android.app.NotificationManager.IMPORTANCE_LOW
++                        ? INotifications.Urgency.LOW : INotifications.Urgency.NORMAL;
++            }
++
+             @Override
+             public void onListenerConnected() {
+                 Log.i(TAG, "Connected to system notification manager");
+@@ -304,9 +395,16 @@ public class WayDroidService extends LineageSystemService {
+                     return;
+                 }
+ 
++                // A group's summary repeats its notifications: only when it
++                // is alone (some apps post just the summary)
++                if ((notification.flags & Notification.FLAG_GROUP_SUMMARY) != 0
++                        && hasGroupChildren(sbn)) {
++                    return;
++                }
++
+                 String appName = _getAppName(packageName);
+-                String summary = notification.extras.getString(Notification.EXTRA_TITLE, "");
+-                String body = notification.extras.getString(Notification.EXTRA_TEXT, "");
++                String summary = notificationTitle(notification);
++                String body = notificationBody(notification);
+ 
+                 List<INotifications.Action> hostActions = new LinkedList<INotifications.Action>();
+                 Map<String, PendingIntent> actionMap = new HashMap<String, PendingIntent>();
+@@ -337,12 +435,15 @@ public class WayDroidService extends LineageSystemService {
+ 
+                 INotifications.ImageData image = getImageData(notification);
+ 
+-                String category = ""; // TODO: try to map Android category to FDO category
++                // Messages light the notification LED on the host
++                // (Lipstick's im.received category)
++                String category = Notification.CATEGORY_MESSAGE.equals(notification.category)
++                        ? "im.received" : "";
+                 boolean suppressSound = true; // TODO: consider playing the sound on the desktop and silencing android instead
+                 int expireTimeout = INotifications.TIMEOUT_DEFAULT;
+                 boolean isResident = true;
+                 boolean isTransient = false;
+-                byte urgency = INotifications.Urgency.NORMAL; // TODO: try to map Android importance to FDO urgency
++                byte urgency = notificationUrgency(sbn);
+ 
+                 int existingId = mNotificationIdMap.getOrDefault(key, INotifications.ID_NONE);
+ 
+-- 
+2.53.0
+

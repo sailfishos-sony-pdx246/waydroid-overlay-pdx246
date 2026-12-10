@@ -1,0 +1,31 @@
+# SPDX-FileCopyrightText: Johannes Meyer zum Alten Borgloh
+# SPDX-License-Identifier: Apache-2.0
+#
+# The sources of overlay/ (scripts/setup-tree.sh and scripts/update.sh read this file).
+#
+# The images the parts are for: Waydroid's LineageOS 20 arm64 images that the port's download
+# channel installs, by their build times (ro.system.build.date.utc, ro.vendor.build.date.utc),
+# as waydroid.cfg has them:
+#   system VANILLA, built 2026-09-27 04:52:29 CEST
+#   vendor HALIUM_16, built 2026-10-22 12:06:05 CEST
+SYSTEM_DATETIME=1790477549
+VENDOR_DATETIME=1792663565
+
+# LineageOS 20 with Waydroid's projects, synced shallow on 2026-12-10. The projects below are
+# pinned to the commits the images were built from (their branch heads on the images' build
+# days); the others stay at their heads (device/waydroid/waydroid 2234f4b75220 is the image's).
+LINEAGE_BRANCH=lineage-20.0
+LUNCH_TARGET=lineage_waydroid_arm64-userdebug
+
+# waydroid/android_vendor_waydroid (vendor/extra): the local manifests
+# (manifest_scripts/manifests-33) and Waydroid's patches (apply-waydroid-patches)
+VENDOR_WAYDROID=1b95b85221f4faaa357932fa5e93eacb7430f636
+
+# waydroid/android_hardware_waydroid (hardware/waydroid), then patches/hardware-waydroid:
+# the display driver's window per app and task HAL 1.1, from the Sailfish OS port for the
+# Nothing Phone (3a) (github.com/sfosasteroids/android_hardware_waydroid, branch sailfish-alien)
+HARDWARE_WAYDROID=5af0c114a19fc916de837ad553524cd2aade2719
+
+# LineageOS/android_lineage-sdk (lineage-sdk), then Waydroid's patches, then
+# patches/lineage-sdk (from the same port)
+LINEAGE_SDK=e2c5bd211e09c2481456f0713b2e137ee99d3934

@@ -1,0 +1,234 @@
+From 39c2eceefcfc40b59742cf97bf05945ba8fe7e0a Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <noreply@anthropic.com>
+Date: Tue, 24 Nov 2026 02:01:21 +0200
+Subject: [PATCH 06/21] Alien windows: bring tasks back with moveTaskToFront
+ (task HAL 1.1)
+
+setFocusedTask() only moves focus between visible tasks; it does not
+bring back a task that Android moved behind its home screen (Back at the
+root activity). Task HAL 1.1 gets a oneway moveTaskToFront(), implemented
+with IActivityTaskManager.startActivityFromRecents() (Android 13:
+transaction 13) as Android's recent apps screen does, which also starts a
+task again whose process has ended. Being oneway, it is safe from the
+Wayland thread.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 1417ae4a3a32f4cee8df3b3ec1eff2aa07e9c4a7)
+---
+ hwcomposer/alien-shell.cpp                    |  8 +-
+ interfaces/task/1.0/default/WaydroidTask.cpp  |  8 ++
+ interfaces/task/1.0/default/WaydroidTask.h    |  1 +
+ .../IActivityTaskManager.cpp                  | 78 +++++++++++++++++++
+ .../android/app/BpActivityTaskManager.h       |  1 +
+ .../android/app/IActivityTaskManager.h        |  3 +
+ interfaces/task/1.1/IWaydroidTask.hal         |  8 ++
+ 7 files changed, 103 insertions(+), 4 deletions(-)
+
+diff --git a/hwcomposer/alien-shell.cpp b/hwcomposer/alien-shell.cpp
+index 463204b..b015436 100644
+--- a/hwcomposer/alien-shell.cpp
++++ b/hwcomposer/alien-shell.cpp
+@@ -94,12 +94,12 @@ alien_surface_handle_configure(void *data, struct alien_surface *surface,
+     window->alien_cover = cover;
+ 
+     // Shown by the compositor (app switcher, launcher) while Android draws
+-    // another task: bring this one to the front. Not during window::create,
+-    // which holds windowsMutex: a new window's task is not backgrounded.
++    // another task, or none: bring this one to the front. setFocusedTask()
++    // would not bring back a task that Android moved behind its home screen.
+     uint32_t taskID;
+-    if (!hidden && !cover && window->alien_backgrounded && window->display->task
++    if (!hidden && !cover && window->alien_backgrounded && window->display->task_1_1
+         && window_task_id(window, &taskID))
+-        window->display->task->setFocusedTask(taskID);
++        window->display->task_1_1->moveTaskToFront(taskID); // oneway
+ 
+     struct display *display = window->display;
+     if (!display->width || !display->height) {
+diff --git a/interfaces/task/1.0/default/WaydroidTask.cpp b/interfaces/task/1.0/default/WaydroidTask.cpp
+index 25fc929..f49766e 100644
+--- a/interfaces/task/1.0/default/WaydroidTask.cpp
++++ b/interfaces/task/1.0/default/WaydroidTask.cpp
+@@ -83,6 +83,14 @@ Return<void> WaydroidTask::resizeTask(uint32_t taskID, int32_t left, int32_t top
+     return Void();
+ }
+ 
++Return<void> WaydroidTask::moveTaskToFront(uint32_t taskID) {
++    int32_t ret;
++    sp<IActivityTaskManager> atm = activityTaskManager();
++    if (atm != nullptr)
++        atm->startActivityFromRecents(taskID, &ret);
++    return Void();
++}
++
+ Return<void> WaydroidTask::getAppName(const hidl_string& packageName, getAppName_cb _hidl_cb) {
+     android::String16 AppName;
+     if (mPlatform == nullptr) {
+diff --git a/interfaces/task/1.0/default/WaydroidTask.h b/interfaces/task/1.0/default/WaydroidTask.h
+index 8653442..a13e01f 100644
+--- a/interfaces/task/1.0/default/WaydroidTask.h
++++ b/interfaces/task/1.0/default/WaydroidTask.h
+@@ -52,6 +52,7 @@ struct WaydroidTask : public ::vendor::waydroid::task::V1_1::IWaydroidTask {
+     // Methods from ::vendor::waydroid::task::V1_1::IWaydroidTask follow.
+     Return<void> resizeTask(uint32_t taskID, int32_t left, int32_t top,
+                             int32_t right, int32_t bottom) override;
++    Return<void> moveTaskToFront(uint32_t taskID) override;
+   private:
+     sp<IActivityTaskManager> activityTaskManager();
+     sp<IActivityTaskManager> mActivityTaskManager;
+diff --git a/interfaces/task/1.0/default/binder-interfaces/IActivityTaskManager.cpp b/interfaces/task/1.0/default/binder-interfaces/IActivityTaskManager.cpp
+index 426a172..7c31043 100644
+--- a/interfaces/task/1.0/default/binder-interfaces/IActivityTaskManager.cpp
++++ b/interfaces/task/1.0/default/binder-interfaces/IActivityTaskManager.cpp
+@@ -23,6 +23,10 @@ IMPLEMENT_META_INTERFACE(ActivityTaskManager, "android.app.IActivityTaskManager"
+   return ::android::binder::Status::fromStatusT(::android::UNKNOWN_TRANSACTION);
+ }
+ 
++::android::binder::Status IActivityTaskManagerDefault::startActivityFromRecents(int32_t, int32_t*) {
++  return ::android::binder::Status::fromStatusT(::android::UNKNOWN_TRANSACTION);
++}
++
+ ::android::binder::Status IActivityTaskManagerDefault::resizeTask(int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, bool*) {
+   return ::android::binder::Status::fromStatusT(::android::UNKNOWN_TRANSACTION);
+ }
+@@ -129,6 +133,44 @@ BpActivityTaskManager::BpActivityTaskManager(const ::android::sp<::android::IBin
+   return _aidl_status;
+ }
+ 
++::android::binder::Status BpActivityTaskManager::startActivityFromRecents(int32_t taskId, int32_t* _aidl_return) {
++  ::android::Parcel _aidl_data;
++  ::android::Parcel _aidl_reply;
++  ::android::status_t _aidl_ret_status = ::android::OK;
++  ::android::binder::Status _aidl_status;
++  _aidl_ret_status = _aidl_data.writeInterfaceToken(getInterfaceDescriptor());
++  if (((_aidl_ret_status) != (::android::OK))) {
++    goto _aidl_error;
++  }
++  _aidl_ret_status = _aidl_data.writeInt32(taskId);
++  if (((_aidl_ret_status) != (::android::OK))) {
++    goto _aidl_error;
++  }
++  // in Bundle options: null
++  _aidl_ret_status = _aidl_data.writeInt32(0);
++  if (((_aidl_ret_status) != (::android::OK))) {
++    goto _aidl_error;
++  }
++  _aidl_ret_status = remote()->transact(::android::IBinder::FIRST_CALL_TRANSACTION + 13 /* startActivityFromRecents */, _aidl_data, &_aidl_reply);
++  if (((_aidl_ret_status) != (::android::OK))) {
++    goto _aidl_error;
++  }
++  _aidl_ret_status = _aidl_status.readFromParcel(_aidl_reply);
++  if (((_aidl_ret_status) != (::android::OK))) {
++    goto _aidl_error;
++  }
++  if (!_aidl_status.isOk()) {
++    return _aidl_status;
++  }
++  _aidl_ret_status = _aidl_reply.readInt32(_aidl_return);
++  if (((_aidl_ret_status) != (::android::OK))) {
++    goto _aidl_error;
++  }
++  _aidl_error:
++  _aidl_status.setFromStatusT(_aidl_ret_status);
++  return _aidl_status;
++}
++
+ ::android::binder::Status BpActivityTaskManager::resizeTask(int32_t taskId, int32_t left, int32_t top, int32_t right, int32_t bottom, int32_t resizeMode, bool* _aidl_return) {
+   ::android::Parcel _aidl_data;
+   ::android::Parcel _aidl_reply;
+@@ -253,6 +295,42 @@ namespace app {
+     }
+   }
+   break;
++  case ::android::IBinder::FIRST_CALL_TRANSACTION + 13 /* startActivityFromRecents */:
++  {
++    int32_t in_taskId;
++    int32_t in_nonNull;
++    int32_t _aidl_return;
++    if (!(_aidl_data.checkInterface(this))) {
++      _aidl_ret_status = ::android::BAD_TYPE;
++      break;
++    }
++    _aidl_ret_status = _aidl_data.readInt32(&in_taskId);
++    if (((_aidl_ret_status) != (::android::OK))) {
++      break;
++    }
++    // Only null options are supported
++    _aidl_ret_status = _aidl_data.readInt32(&in_nonNull);
++    if (((_aidl_ret_status) != (::android::OK))) {
++      break;
++    }
++    if (in_nonNull) {
++      _aidl_ret_status = ::android::BAD_VALUE;
++      break;
++    }
++    ::android::binder::Status _aidl_status(startActivityFromRecents(in_taskId, &_aidl_return));
++    _aidl_ret_status = _aidl_status.writeToParcel(_aidl_reply);
++    if (((_aidl_ret_status) != (::android::OK))) {
++      break;
++    }
++    if (!_aidl_status.isOk()) {
++      break;
++    }
++    _aidl_ret_status = _aidl_reply->writeInt32(_aidl_return);
++    if (((_aidl_ret_status) != (::android::OK))) {
++      break;
++    }
++  }
++  break;
+   case ::android::IBinder::FIRST_CALL_TRANSACTION + 48 /* resizeTask */:
+   {
+     int32_t in_taskId;
+diff --git a/interfaces/task/1.0/default/binder-interfaces/include/android/app/BpActivityTaskManager.h b/interfaces/task/1.0/default/binder-interfaces/include/android/app/BpActivityTaskManager.h
+index 88d97fb..5327ae7 100644
+--- a/interfaces/task/1.0/default/binder-interfaces/include/android/app/BpActivityTaskManager.h
++++ b/interfaces/task/1.0/default/binder-interfaces/include/android/app/BpActivityTaskManager.h
+@@ -17,6 +17,7 @@ public:
+   ::android::binder::Status setFocusedTask(int32_t taskId) override;
+   ::android::binder::Status removeTask(int32_t taskId, bool* _aidl_return) override;
+   ::android::binder::Status removeAllVisibleRecentTasks() override;
++  ::android::binder::Status startActivityFromRecents(int32_t taskId, int32_t* _aidl_return) override;
+   ::android::binder::Status resizeTask(int32_t taskId, int32_t left, int32_t top, int32_t right, int32_t bottom, int32_t resizeMode, bool* _aidl_return) override;
+ };  // class BpActivityTaskManager
+ 
+diff --git a/interfaces/task/1.0/default/binder-interfaces/include/android/app/IActivityTaskManager.h b/interfaces/task/1.0/default/binder-interfaces/include/android/app/IActivityTaskManager.h
+index 2785f1c..cbf1b9c 100644
+--- a/interfaces/task/1.0/default/binder-interfaces/include/android/app/IActivityTaskManager.h
++++ b/interfaces/task/1.0/default/binder-interfaces/include/android/app/IActivityTaskManager.h
+@@ -17,6 +17,8 @@ public:
+   virtual ::android::binder::Status setFocusedTask(int32_t taskId) = 0;
+   virtual ::android::binder::Status removeTask(int32_t taskId, bool* _aidl_return) = 0;
+   virtual ::android::binder::Status removeAllVisibleRecentTasks() = 0;
++  // startActivityFromRecents(int taskId, in Bundle options), options null
++  virtual ::android::binder::Status startActivityFromRecents(int32_t taskId, int32_t* _aidl_return) = 0;
+   // resizeTask(int taskId, in Rect bounds, int resizeMode)
+   virtual ::android::binder::Status resizeTask(int32_t taskId, int32_t left, int32_t top, int32_t right, int32_t bottom, int32_t resizeMode, bool* _aidl_return) = 0;
+ };  // class IActivityTaskManager
+@@ -27,6 +29,7 @@ public:
+   ::android::binder::Status setFocusedTask(int32_t taskId) override;
+   ::android::binder::Status removeTask(int32_t taskId, bool* _aidl_return) override;
+   ::android::binder::Status removeAllVisibleRecentTasks() override;
++  ::android::binder::Status startActivityFromRecents(int32_t taskId, int32_t* _aidl_return) override;
+   ::android::binder::Status resizeTask(int32_t taskId, int32_t left, int32_t top, int32_t right, int32_t bottom, int32_t resizeMode, bool* _aidl_return) override;
+ 
+ };
+diff --git a/interfaces/task/1.1/IWaydroidTask.hal b/interfaces/task/1.1/IWaydroidTask.hal
+index f26159b..c2efceb 100644
+--- a/interfaces/task/1.1/IWaydroidTask.hal
++++ b/interfaces/task/1.1/IWaydroidTask.hal
+@@ -27,4 +27,12 @@ interface IWaydroidTask extends @1.0::IWaydroidTask {
+      */
+     oneway resizeTask(uint32_t taskID, int32_t left, int32_t top,
+                       int32_t right, int32_t bottom);
++
++    /**
++     * Brings a task to the front, as Android's recent apps screen does:
++     * also a task that Android moved back (Back at its root activity), and
++     * one whose process has ended, which is started again. For a
++     * compositor showing the task's window again (app switcher).
++     */
++    oneway moveTaskToFront(uint32_t taskID);
+ };
+-- 
+2.53.0
+

@@ -1,0 +1,71 @@
+From df715a3fa88f1fde8433e21dc3d6a96ad21c330a Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <noreply@anthropic.com>
+Date: Tue, 24 Nov 2026 11:00:03 +0200
+Subject: [PATCH 14/21] hwcomposer: no measuring window with alien windows
+
+At start the hwcomposer made a window only to learn the display's size
+and destroyed it again. With lipstick's alien windows the compositor
+showed it for a moment, and it took the focus: the starting screen of
+the app being opened went to the background. Alien windows are full
+screen, so take the size from the output instead.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 9a3af3cd7b9d5568ca4511aebf7e3a11e31baef3)
+---
+ hwcomposer/hwcomposer.cpp | 22 +++++++++++++++++-----
+ hwcomposer/wayland-hwc.h  |  5 +++++
+ 2 files changed, 22 insertions(+), 5 deletions(-)
+
+diff --git a/hwcomposer/hwcomposer.cpp b/hwcomposer/hwcomposer.cpp
+index 47b2570..aa1a9d7 100644
+--- a/hwcomposer/hwcomposer.cpp
++++ b/hwcomposer/hwcomposer.cpp
+@@ -794,12 +794,24 @@ static int hwc_open(const struct hw_module_t* module, const char* name,
+         pdev->display->cursor_handler.reset(new subsurface_cursor_handler());
+     }
+ 
+-    auto first_window = window::create(pdev->display, pdev->should_compose, "Waydroid", "0", {0, 0, 0, 255});
+-    if (!property_get_bool("waydroid.background_start", true)) {
+-        pdev->display->windows.add("Waydroid", std::move(first_window));
+-        property_set("waydroid.active_apps", "Waydroid");
++    // Alien windows are full screen: the display's size is the output's. A
++    // window made only to measure it would be shown by the compositor for a
++    // moment and take the focus (the starting screen of the app being
++    // opened goes to the background).
++    struct display *d = pdev->display;
++    if (alien_shell_enabled(d) && property_get_bool("waydroid.background_start", true)
++            && d->full_width > 0 && d->full_height > 0) {
++        d->req_width = d->full_width / d->scale;
++        d->req_height = d->full_height / d->scale;
++        finished_calibrating(d);
+     } else {
+-        first_window.reset();
++        auto first_window = window::create(pdev->display, pdev->should_compose, "Waydroid", "0", {0, 0, 0, 255});
++        if (!property_get_bool("waydroid.background_start", true)) {
++            pdev->display->windows.add("Waydroid", std::move(first_window));
++            property_set("waydroid.active_apps", "Waydroid");
++        } else {
++            first_window.reset();
++        }
+     }
+ 
+     pdev->vsync_callback_enabled = true;
+diff --git a/hwcomposer/wayland-hwc.h b/hwcomposer/wayland-hwc.h
+index e4191b4..b6b091d 100644
+--- a/hwcomposer/wayland-hwc.h
++++ b/hwcomposer/wayland-hwc.h
+@@ -428,6 +428,11 @@ struct display {
+ bool
+ handle_window_size(struct window *window, int32_t width, int32_t height);
+ 
++/* The display's size is known (req_width, req_height, scale): sets it
++ * and Android's density from it */
++void
++finished_calibrating(struct display *d);
++
+ /* A shell's close event: ends the window's Android task and drops the
+  * window. Takes windowsMutex itself; call without it. */
+ void
+-- 
+2.53.0
+

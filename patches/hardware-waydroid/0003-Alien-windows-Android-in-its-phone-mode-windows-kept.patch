@@ -1,0 +1,126 @@
+From 283743bfd002a084813aa8ec978b45973a44b9ba Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <noreply@anthropic.com>
+Date: Tue, 24 Nov 2026 01:47:36 +0200
+Subject: [PATCH 03/21] Alien windows: Android in its phone mode, windows kept
+ for covered tasks
+
+With persist.waydroid.multi_windows, Android runs in its PC mode:
+freeform tasks with WM Shell's window captions, every app running and
+drawn. A phone's compositor that gives each task a window of its own
+(lipstick's alien_manager) wants Android's phone mode instead: full
+screen tasks without captions, only the top one drawn.
+
+- Per-task windows whenever alien_manager is bound, without the property.
+- A task covered by another app's task keeps its window (and app switcher
+  entry) with its last frame; keyboard focus brings it to the front again.
+  A task leaving without another app's task taking its place has ended:
+  its window goes.
+- The content goes into the window's own surface: lipstick takes a
+  window's size from that surface's buffer and leaves windows with the
+  1x1 background buffer out of the app switcher.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit b842b5168edd98714821fcec1594d934626080f1)
+---
+ hwcomposer/hwcomposer.cpp         |  6 ++++++
+ hwcomposer/modes/multi-window.cpp | 23 +++++++++++++++++++++++
+ hwcomposer/wayland-hwc.cpp        |  5 +++++
+ hwcomposer/wayland-hwc.h          |  3 +++
+ 4 files changed, 37 insertions(+)
+
+diff --git a/hwcomposer/hwcomposer.cpp b/hwcomposer/hwcomposer.cpp
+index d24b035..a23ece3 100644
+--- a/hwcomposer/hwcomposer.cpp
++++ b/hwcomposer/hwcomposer.cpp
+@@ -766,6 +766,12 @@ static int hwc_open(const struct hw_module_t* module, const char* name,
+ 
+     pdev->gralloc_handler = gralloc_handler(pdev->display);
+     pdev->multi_windows = property_get_bool("persist.waydroid.multi_windows", false);
++    // Alien windows (alien-shell.h): a window per task, with Android in its
++    // phone mode. persist.waydroid.multi_windows would also switch Android
++    // to its PC mode (freeform tasks with window captions, every app
++    // running), which a phone's compositor does not want.
++    if (alien_shell_enabled(pdev->display))
++        pdev->multi_windows = true;
+     if (pdev->multi_windows && !pdev->display->subcompositor) {
+         ALOGW("multi window mode requested but wl_subcompositor is not supported. Disabling it.");
+         pdev->multi_windows = false;
+diff --git a/hwcomposer/modes/multi-window.cpp b/hwcomposer/modes/multi-window.cpp
+index bfc251a..2159ef1 100644
+--- a/hwcomposer/modes/multi-window.cpp
++++ b/hwcomposer/modes/multi-window.cpp
+@@ -75,16 +75,39 @@ int multi_window_mode::setup_set(waydroid_hwc_composer_device_1* pdev, hwc_displ
+ 
+ int multi_window_mode::cleanup_stale_windows(waydroid_hwc_composer_device_1* pdev,
+                                              hwc_display_contents_1_t* contents) {
++    // Alien windows (alien-shell.h) keep Android in its phone mode, where
++    // only the top task is drawn. A task that another app's task covers
++    // has no layers, but it is still a running app: its window stays in the
++    // compositor (and its app switcher) with the last frame, until it is
++    // shown again (keyboard focus brings the task to the front) or closed.
++    // A task that leaves without another app's task taking its place has
++    // ended, or gone to Android's home screen: its window goes.
++    bool app_task_shown = false;
++    for (size_t i = 0; i < contents->numHwLayers; ++i) {
++        const auto &layer_info = layer_infos[i];
++        if (can_handle_layer(contents->hwLayers[i]) && layer_info.type == LayerSplitType::TID
++            && !is_blacklisted(pdev, layer_info.aid, layer_info.component)) {
++            app_task_shown = true;
++            break;
++        }
++    }
++
+     pdev->display->windows.erase_if([&](const auto& it){
+         const auto& key = it.first;
++        struct window *window = it.second.get();
+         for (size_t i = 0; i < contents->numHwLayers; ++i) {
+             const auto &layer_info = layer_infos[i];
+             const auto &layer = contents->hwLayers[i];
+             if (can_handle_layer(layer)
+                 && layer_info.type != LayerSplitType::Empty && layer_info.key() == key) {
++                window->alien_backgrounded = false;
+                 return false;
+             }
+         }
++        if (window->alien_surface && (window->alien_backgrounded || app_task_shown)) {
++            window->alien_backgrounded = true;
++            return false;
++        }
+         return true;
+     });
+ 
+diff --git a/hwcomposer/wayland-hwc.cpp b/hwcomposer/wayland-hwc.cpp
+index c3a1901..d39a984 100644
+--- a/hwcomposer/wayland-hwc.cpp
++++ b/hwcomposer/wayland-hwc.cpp
+@@ -632,8 +632,13 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
+ 
+     // TODO: Fix background when viewport is not supported
+     // No subsurface background for us!
++    // Alien windows: lipstick takes a window's size from its surface's
++    // buffer and leaves a window with the 1x1 background buffer (scaled by
++    // wp_viewport) out of the app switcher: the content goes into the
++    // window's own surface.
+     if (!display->subcompositor ||
+         !display->viewporter ||
++        window->alien_surface ||
+         property_get_bool("persist.waydroid.no_background_subsurface", false)) {
+         window->dedicated_background_surface = false;
+         window->layers.emplace_back(window->surface, window->viewport);
+diff --git a/hwcomposer/wayland-hwc.h b/hwcomposer/wayland-hwc.h
+index 3f80491..bfddf78 100644
+--- a/hwcomposer/wayland-hwc.h
++++ b/hwcomposer/wayland-hwc.h
+@@ -201,6 +201,9 @@ struct window {
+     // requested for it (display pixels)
+     int32_t alien_width, alien_height;
+     int32_t alien_task_width, alien_task_height;
++    // The task is behind another app's task in Android (phone mode: only
++    // the top task is drawn); the window stays, with its last frame
++    bool alien_backgrounded;
+ 
+     /* Used for the background color */
+     bool dedicated_background_surface;
+-- 
+2.53.0
+

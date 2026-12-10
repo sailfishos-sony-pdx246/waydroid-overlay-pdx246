@@ -1,0 +1,49 @@
+From 255144913a4d4616e88e9096dc1ac1feb979f224 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <noreply@anthropic.com>
+Date: Tue, 24 Nov 2026 11:53:55 +0200
+Subject: [PATCH 15/21] Alien windows: an app's video layers go into its window
+
+Layers outside a task's layer tree are named without TID (SurfaceView,
+video: "package/activity(BLAST)"). With alien windows only the keyboard
+and navigation bar among them were placed, so video never showed. Put
+a layer named after an app's package into that app's window.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 878c0169483c6d0a824efa615c369402b268c758)
+---
+ hwcomposer/modes/multi-window.cpp | 19 +++++++++++++++++--
+ 1 file changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/hwcomposer/modes/multi-window.cpp b/hwcomposer/modes/multi-window.cpp
+index 42e2157..3457f76 100644
+--- a/hwcomposer/modes/multi-window.cpp
++++ b/hwcomposer/modes/multi-window.cpp
+@@ -45,8 +45,23 @@ window *multi_window_mode::get_window(waydroid_hwc_composer_device_1 *pdev, laye
+         }
+     } else if (layer_info.type == LayerSplitType::RawName) {
+         if (alien_shell_enabled(pdev->display)) {
+-            // Alien windows: Android's keyboard and navigation bar (Back only,
+-            // phone mode) are part of the app on screen, as in Android
++            // Alien windows: an app's own layers outside its task's layer
++            // tree, named "package/activity(BLAST)" (video, SurfaceView) go
++            // into the app's window, the one on screen first
++            const auto slash = layer_info.aid.find('/');
++            if (slash != std::string::npos && slash > 0) {
++                const std::string package = layer_info.aid.substr(0, slash);
++                auto top = windows.find(top_app_key);
++                if (top != windows.end() && top->second->alien_package == package)
++                    return top->second.get();
++                for (auto &it : windows) {
++                    if (it.second->alien_surface && it.second->alien_package == package)
++                        return it.second.get();
++                }
++                return nullptr;
++            }
++            // Android's keyboard and navigation bar (Back only, phone mode)
++            // are part of the app on screen, as in Android
+             if (layer_info.aid != "InputMethod" && layer_info.aid.rfind("NavigationBar", 0) != 0)
+                 return nullptr;
+             auto it = windows.find(top_app_key);
+-- 
+2.53.0
+

@@ -1,0 +1,373 @@
+From 5a9f02acef34566b06fe7ad7f31f8fe20495aba6 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <noreply@anthropic.com>
+Date: Tue, 24 Nov 2026 10:19:01 +0200
+Subject: [PATCH 11/21] Alien windows: Android shows its home when the app is
+ minimized
+
+When the compositor hides the window on screen or shows it as a cover
+(app switcher, another app over it, the lock screen), Android shows its
+home shortly after (task HAL 1.1 showHome: setFocusedTask on the home
+root task's task), unless another window is shown meanwhile, so the
+app's activities pause and stop as on a phone and it loses focus. Its
+window keeps its last frame; showing it again brings the task back
+(moveTaskToFront). A window the compositor hides or shows as a cover is
+no longer closed when Android's home comes up.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 7b5082183c7b798c65cb4191c6b3ab9ca031d453)
+---
+ hwcomposer/alien-shell.cpp                    | 59 +++++++++++++++++--
+ hwcomposer/modes/multi-window.cpp             | 16 +++--
+ hwcomposer/wayland-hwc.h                      |  3 +
+ interfaces/task/1.0/default/WaydroidTask.cpp  | 16 +++++
+ interfaces/task/1.0/default/WaydroidTask.h    |  1 +
+ .../IActivityTaskManager.cpp                  | 58 ++++++++++++++++++
+ .../android/app/BpActivityTaskManager.h       |  1 +
+ .../android/app/IActivityTaskManager.h        |  4 ++
+ interfaces/task/1.1/IWaydroidTask.hal         |  9 +++
+ 9 files changed, 157 insertions(+), 10 deletions(-)
+
+diff --git a/hwcomposer/alien-shell.cpp b/hwcomposer/alien-shell.cpp
+index b321b25..5a030f9 100644
+--- a/hwcomposer/alien-shell.cpp
++++ b/hwcomposer/alien-shell.cpp
+@@ -44,6 +44,17 @@
+ 
+ #include "alien-manager-client-protocol.h"
+ 
++// Between an app leaving the screen and Android showing its home
++static constexpr int64_t ALIEN_HOME_DELAY_NS = 400 * 1000 * 1000;
++
++static int64_t
++monotonic_ns()
++{
++    struct timespec now;
++    clock_gettime(CLOCK_MONOTONIC, &now);
++    return static_cast<int64_t>(now.tv_sec) * 1000000000 + now.tv_nsec;
++}
++
+ // The Android task of a window; "0" and "none" are not tasks
+ static bool
+ window_task_id(const struct window *window, uint32_t *taskID)
+@@ -95,10 +106,25 @@ alien_surface_handle_configure(void *data, struct alien_surface *surface,
+         else if (state[i] == ALIEN_SURFACE_STATE_COVER)
+             cover = true;
+     }
++    struct display *display = window->display;
++    bool was_shown = window->configured && !window->alien_hidden && !window->alien_cover;
+     window->alien_hidden = hidden;
+     window->alien_cover = cover;
+     window->alien_serial = serial;
+ 
++    // The app on screen left it (minimized to the app switcher, covered by
++    // another app, the lock screen): as on a phone, Android shows its home,
++    // so the app's activities pause and stop and it loses focus. Its window
++    // stays with its last frame (a window the compositor hides or shows as
++    // a cover is not closed when Android's home comes up, multi-window.cpp).
++    // Shortly after, unless a window is shown in the meantime: switching to
++    // another Android app brings that one to the front instead.
++    if (was_shown && (hidden || cover)) {
++        display->alien_home_at = monotonic_ns() + ALIEN_HOME_DELAY_NS;
++    } else if (!hidden && !cover) {
++        display->alien_home_at = 0;
++    }
++
+     // Shown by the compositor (app switcher, launcher) while Android draws
+     // another task, or none: bring this one to the front. setFocusedTask()
+     // would not bring back a task that Android moved behind its home screen.
+@@ -107,7 +133,6 @@ alien_surface_handle_configure(void *data, struct alien_surface *surface,
+         && window_task_id(window, &taskID))
+         window->display->task_1_1->moveTaskToFront(taskID); // oneway
+ 
+-    struct display *display = window->display;
+     if (!display->width || !display->height) {
+         // Calibration (the first window): the compositor's size for it is
+         // the display's size
+@@ -211,6 +236,25 @@ alien_close_ended_tasks(struct display *display)
+     }
+ }
+ 
++// Shows Android's home once due, if no window is shown by then
++static void
++alien_show_home_when_due(struct display *display)
++{
++    int64_t at = display->alien_home_at;
++    if (!at || monotonic_ns() < at || !display->task_1_1)
++        return;
++    display->alien_home_at = 0;
++    {
++        std::scoped_lock lock(display->windowsMutex);
++        for (auto &it : display->windows) {
++            struct window *window = it.second.get();
++            if (window->alien_surface && !window->alien_hidden && !window->alien_cover)
++                return;
++        }
++    }
++    display->task_1_1->showHome(); // oneway
++}
++
+ static void *
+ alien_raise_thread(void *data)
+ {
+@@ -218,8 +262,16 @@ alien_raise_thread(void *data)
+     const prop_info *pi = nullptr;
+     uint32_t serial = 0;
+     const struct timespec timeout = {1, 0};
++    // Short enough for the pending home (alien_home_at)
++    const struct timespec tick = {0, 100 * 1000 * 1000};
++    int64_t ended_check_at = 0;
+ 
+     while (display->alien_raise_running) {
++        alien_show_home_when_due(display);
++        if (monotonic_ns() >= ended_check_at) {
++            alien_close_ended_tasks(display); // about once a second
++            ended_check_at = monotonic_ns() + 1000 * 1000 * 1000;
++        }
+         if (!pi) {
+             pi = __system_property_find("waydroid.active_apps");
+             if (!pi) {
+@@ -232,10 +284,8 @@ alien_raise_thread(void *data)
+             continue;
+         }
+         uint32_t new_serial;
+-        if (!__system_property_wait(pi, serial, &new_serial, &timeout)) {
+-            alien_close_ended_tasks(display); // about once a second
++        if (!__system_property_wait(pi, serial, &new_serial, &tick))
+             continue;
+-        }
+         serial = new_serial;
+ 
+         char package[PROP_VALUE_MAX];
+@@ -263,6 +313,7 @@ alien_shell_start(struct display *display)
+ {
+     if (!display->alien_manager)
+         return;
++    display->alien_home_at = 0;
+     display->alien_raise_running = true;
+     if (pthread_create(&display->alien_raise_thread, nullptr, alien_raise_thread, display) != 0) {
+         ALOGE("Cannot start the alien window raise thread");
+diff --git a/hwcomposer/modes/multi-window.cpp b/hwcomposer/modes/multi-window.cpp
+index 4d3c96f..42e2157 100644
+--- a/hwcomposer/modes/multi-window.cpp
++++ b/hwcomposer/modes/multi-window.cpp
+@@ -88,11 +88,14 @@ int multi_window_mode::cleanup_stale_windows(waydroid_hwc_composer_device_1* pde
+     // the compositor (and its app switcher), with its last frame: covered
+     // by another app's task. Keyboard focus brings it to the front again;
+     // closing it in the compositor removes the task (handle_window_close).
+-    // When Android's home screen comes up with no app on it, the app on top
+-    // was left with Back at its root (apps are launched on top of Android's
+-    // home, WayDroidService): its window closes, as a Sailfish app's does
+-    // when it quits, and the user is back on the compositor's home screen.
+-    // Android keeps the task, so launching the app again resumes it.
++    // When Android's home screen comes up with no app on it while the app
++    // on top is on the compositor's screen, it was left with Back at its
++    // root (apps are launched on top of Android's home, WayDroidService):
++    // its window closes, as a Sailfish app's does when it quits, and the
++    // user is back on the compositor's home screen. Android keeps the task,
++    // so launching the app again resumes it. A window the compositor hides
++    // or shows as a cover stays: Android's home came because the app was
++    // minimized (alien-shell.cpp).
+     top_app_key.clear();
+     bool home_shown = false;
+     for (size_t i = 0; i < contents->numHwLayers; ++i) {
+@@ -118,7 +121,8 @@ int multi_window_mode::cleanup_stale_windows(waydroid_hwc_composer_device_1* pde
+             }
+         }
+         if (window->alien_surface) {
+-            if (!window->alien_backgrounded && top_app_key.empty() && home_shown)
++            if (!window->alien_backgrounded && !window->alien_hidden && !window->alien_cover
++                && top_app_key.empty() && home_shown)
+                 return true;
+             window->alien_backgrounded = true;
+             return false;
+diff --git a/hwcomposer/wayland-hwc.h b/hwcomposer/wayland-hwc.h
+index a4ca8cc..e4191b4 100644
+--- a/hwcomposer/wayland-hwc.h
++++ b/hwcomposer/wayland-hwc.h
+@@ -415,6 +415,9 @@ struct display {
+     pthread_t alien_raise_thread;
+     std::atomic<bool> alien_raise_running;
+     std::map<std::string, alien_client_ref> alien_clients;
++    // When to show Android's home (CLOCK_MONOTONIC ns, 0: not to): the
++    // compositor minimized the app on screen (alien-shell.cpp)
++    std::atomic<int64_t> alien_home_at;
+ 
+     const hwc_procs_t *procs;
+     bool needHotplug;
+diff --git a/interfaces/task/1.0/default/WaydroidTask.cpp b/interfaces/task/1.0/default/WaydroidTask.cpp
+index 55eb597..57ee0ff 100644
+--- a/interfaces/task/1.0/default/WaydroidTask.cpp
++++ b/interfaces/task/1.0/default/WaydroidTask.cpp
+@@ -100,6 +100,22 @@ Return<bool> WaydroidTask::taskExists(uint32_t taskID) {
+     return right > left && bottom > top;
+ }
+ 
++// WindowConfiguration.WINDOWING_MODE_UNDEFINED, ACTIVITY_TYPE_HOME
++static constexpr int32_t WINDOWING_MODE_UNDEFINED = 0;
++static constexpr int32_t ACTIVITY_TYPE_HOME = 2;
++
++Return<void> WaydroidTask::showHome() {
++    std::vector<int32_t> homeTasks;
++    sp<IActivityTaskManager> atm = activityTaskManager();
++    if (atm == nullptr
++            || !atm->getRootTaskInfo(WINDOWING_MODE_UNDEFINED, ACTIVITY_TYPE_HOME, &homeTasks).isOk()
++            || homeTasks.empty())
++        return Void();
++    // The home root task's top task: the launcher's
++    atm->setFocusedTask(homeTasks.back());
++    return Void();
++}
++
+ Return<void> WaydroidTask::getAppName(const hidl_string& packageName, getAppName_cb _hidl_cb) {
+     android::String16 AppName;
+     if (mPlatform == nullptr) {
+diff --git a/interfaces/task/1.0/default/WaydroidTask.h b/interfaces/task/1.0/default/WaydroidTask.h
+index 5d352a8..8857187 100644
+--- a/interfaces/task/1.0/default/WaydroidTask.h
++++ b/interfaces/task/1.0/default/WaydroidTask.h
+@@ -54,6 +54,7 @@ struct WaydroidTask : public ::vendor::waydroid::task::V1_1::IWaydroidTask {
+                             int32_t right, int32_t bottom) override;
+     Return<void> moveTaskToFront(uint32_t taskID) override;
+     Return<bool> taskExists(uint32_t taskID) override;
++    Return<void> showHome() override;
+   private:
+     sp<IActivityTaskManager> activityTaskManager();
+     sp<IActivityTaskManager> mActivityTaskManager;
+diff --git a/interfaces/task/1.0/default/binder-interfaces/IActivityTaskManager.cpp b/interfaces/task/1.0/default/binder-interfaces/IActivityTaskManager.cpp
+index ad21561..ec23ae2 100644
+--- a/interfaces/task/1.0/default/binder-interfaces/IActivityTaskManager.cpp
++++ b/interfaces/task/1.0/default/binder-interfaces/IActivityTaskManager.cpp
+@@ -35,6 +35,10 @@ IMPLEMENT_META_INTERFACE(ActivityTaskManager, "android.app.IActivityTaskManager"
+   return ::android::binder::Status::fromStatusT(::android::UNKNOWN_TRANSACTION);
+ }
+ 
++::android::binder::Status IActivityTaskManagerDefault::getRootTaskInfo(int32_t, int32_t, ::std::vector<int32_t>*) {
++  return ::android::binder::Status::fromStatusT(::android::UNKNOWN_TRANSACTION);
++}
++
+ }  // namespace app
+ 
+ }  // namespace android
+@@ -265,6 +269,60 @@ BpActivityTaskManager::BpActivityTaskManager(const ::android::sp<::android::IBin
+   return _aidl_status;
+ }
+ 
++::android::binder::Status BpActivityTaskManager::getRootTaskInfo(int32_t windowingMode, int32_t activityType, ::std::vector<int32_t>* childTaskIds) {
++  ::android::Parcel _aidl_data;
++  ::android::Parcel _aidl_reply;
++  ::android::status_t _aidl_ret_status = ::android::OK;
++  ::android::binder::Status _aidl_status;
++  int32_t nonNull = 0;
++  int32_t rect;
++  childTaskIds->clear();
++  _aidl_ret_status = _aidl_data.writeInterfaceToken(getInterfaceDescriptor());
++  if (((_aidl_ret_status) != (::android::OK))) {
++    goto _aidl_error;
++  }
++  _aidl_ret_status = _aidl_data.writeInt32(windowingMode);
++  if (((_aidl_ret_status) != (::android::OK))) {
++    goto _aidl_error;
++  }
++  _aidl_ret_status = _aidl_data.writeInt32(activityType);
++  if (((_aidl_ret_status) != (::android::OK))) {
++    goto _aidl_error;
++  }
++  _aidl_ret_status = remote()->transact(::android::IBinder::FIRST_CALL_TRANSACTION + 54 /* getRootTaskInfo */, _aidl_data, &_aidl_reply);
++  if (((_aidl_ret_status) != (::android::OK))) {
++    goto _aidl_error;
++  }
++  _aidl_ret_status = _aidl_status.readFromParcel(_aidl_reply);
++  if (((_aidl_ret_status) != (::android::OK))) {
++    goto _aidl_error;
++  }
++  if (!_aidl_status.isOk()) {
++    return _aidl_status;
++  }
++  // RootTaskInfo (null without such a root task): non-null marker, then
++  // its writeToParcel: bounds (typed Rect: marker and 4 ints), childTaskIds
++  // (int array), the rest not needed
++  _aidl_ret_status = _aidl_reply.readInt32(&nonNull);
++  if (((_aidl_ret_status) != (::android::OK)) || !nonNull) {
++    goto _aidl_error;
++  }
++  _aidl_ret_status = _aidl_reply.readInt32(&nonNull);
++  if (((_aidl_ret_status) != (::android::OK))) {
++    goto _aidl_error;
++  }
++  for (int i = 0; nonNull && i < 4; i++) {
++    _aidl_ret_status = _aidl_reply.readInt32(&rect);
++    if (((_aidl_ret_status) != (::android::OK))) {
++      goto _aidl_error;
++    }
++  }
++  _aidl_ret_status = _aidl_reply.readInt32Vector(childTaskIds);
++  _aidl_error:
++  _aidl_status.setFromStatusT(_aidl_ret_status);
++  return _aidl_status;
++}
++
+ }  // namespace app
+ 
+ }  // namespace android
+diff --git a/interfaces/task/1.0/default/binder-interfaces/include/android/app/BpActivityTaskManager.h b/interfaces/task/1.0/default/binder-interfaces/include/android/app/BpActivityTaskManager.h
+index 6b8e790..370f9aa 100644
+--- a/interfaces/task/1.0/default/binder-interfaces/include/android/app/BpActivityTaskManager.h
++++ b/interfaces/task/1.0/default/binder-interfaces/include/android/app/BpActivityTaskManager.h
+@@ -20,6 +20,7 @@ public:
+   ::android::binder::Status getTaskBounds(int32_t taskId, int32_t* left, int32_t* top, int32_t* right, int32_t* bottom) override;
+   ::android::binder::Status startActivityFromRecents(int32_t taskId, int32_t* _aidl_return) override;
+   ::android::binder::Status resizeTask(int32_t taskId, int32_t left, int32_t top, int32_t right, int32_t bottom, int32_t resizeMode, bool* _aidl_return) override;
++  ::android::binder::Status getRootTaskInfo(int32_t windowingMode, int32_t activityType, ::std::vector<int32_t>* childTaskIds) override;
+ };  // class BpActivityTaskManager
+ 
+ }  // namespace app
+diff --git a/interfaces/task/1.0/default/binder-interfaces/include/android/app/IActivityTaskManager.h b/interfaces/task/1.0/default/binder-interfaces/include/android/app/IActivityTaskManager.h
+index b0bd83e..6c19e53 100644
+--- a/interfaces/task/1.0/default/binder-interfaces/include/android/app/IActivityTaskManager.h
++++ b/interfaces/task/1.0/default/binder-interfaces/include/android/app/IActivityTaskManager.h
+@@ -5,6 +5,7 @@
+ #include <binder/IInterface.h>
+ #include <binder/Status.h>
+ #include <cstdint>
++#include <vector>
+ #include <utils/StrongPointer.h>
+ 
+ namespace android {
+@@ -23,6 +24,8 @@ public:
+   virtual ::android::binder::Status startActivityFromRecents(int32_t taskId, int32_t* _aidl_return) = 0;
+   // resizeTask(int taskId, in Rect bounds, int resizeMode)
+   virtual ::android::binder::Status resizeTask(int32_t taskId, int32_t left, int32_t top, int32_t right, int32_t bottom, int32_t resizeMode, bool* _aidl_return) = 0;
++  // getRootTaskInfo(int windowingMode, int activityType): its childTaskIds
++  virtual ::android::binder::Status getRootTaskInfo(int32_t windowingMode, int32_t activityType, ::std::vector<int32_t>* childTaskIds) = 0;
+ };  // class IActivityTaskManager
+ 
+ class IActivityTaskManagerDefault : public IActivityTaskManager {
+@@ -34,6 +37,7 @@ public:
+   ::android::binder::Status getTaskBounds(int32_t taskId, int32_t* left, int32_t* top, int32_t* right, int32_t* bottom) override;
+   ::android::binder::Status startActivityFromRecents(int32_t taskId, int32_t* _aidl_return) override;
+   ::android::binder::Status resizeTask(int32_t taskId, int32_t left, int32_t top, int32_t right, int32_t bottom, int32_t resizeMode, bool* _aidl_return) override;
++  ::android::binder::Status getRootTaskInfo(int32_t windowingMode, int32_t activityType, ::std::vector<int32_t>* childTaskIds) override;
+ 
+ };
+ 
+diff --git a/interfaces/task/1.1/IWaydroidTask.hal b/interfaces/task/1.1/IWaydroidTask.hal
+index e935368..91ef0ef 100644
+--- a/interfaces/task/1.1/IWaydroidTask.hal
++++ b/interfaces/task/1.1/IWaydroidTask.hal
+@@ -44,4 +44,13 @@ interface IWaydroidTask extends @1.0::IWaydroidTask {
+      * does not draw.
+      */
+     taskExists(uint32_t taskID) generates (bool exists);
++
++    /**
++     * Brings Android's home to the front, behind which every app task is
++     * stopped, as on a phone whose user left the app. Not the Home button:
++     * apps are not told the user left (no picture in picture). For a
++     * compositor that minimized the app's window; moveTaskToFront brings it
++     * back.
++     */
++    oneway showHome();
+ };
+-- 
+2.53.0
+

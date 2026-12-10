@@ -1,0 +1,844 @@
+From f7b5d8fb6d611b669005ffb719b1b883bf75b770 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <noreply@anthropic.com>
+Date: Tue, 24 Nov 2026 00:42:57 +0200
+Subject: [PATCH 01/21] hwcomposer: Use lipstick's alien_manager for app
+ windows on Sailfish OS
+
+Sailfish OS's compositor (lipstick) ties a window to an app by the
+window's process. All of Waydroid's windows come from this one process,
+so in multi-window mode the home screen cannot tell the Android apps
+apart: they do not get their own entries and covers in the app switcher.
+
+For Android apps lipstick has its own protocol, alien_manager. A window
+made through an alien_client created with a package name gets that
+package as its class name, and the home screen matches it with the
+launcher whose desktop file has X-apkd-packageName=<package>.
+
+When the compositor offers alien_manager, create windows as alien
+surfaces: one alien_client per Android package, shared by its windows,
+and one alien_surface per window. Title, minimize, configure (size and
+the hidden/cover states) and close go through it; ping is answered. The
+compositor's oom_score is stored, not yet passed on to Android.
+persist.waydroid.alien_windows=false keeps xdg-shell.
+
+The size and close handling of the xdg toplevel are now shared functions
+used by both shells; xdg-shell behaves as before. WaydroidWindow's
+minimize also works with alien surfaces.
+
+alien-manager.xml is lipstick's protocol/alien-manager.xml, unchanged,
+under the permissive licence in its <copyright> element.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit fe85bbf304aef762b1233641762001e3b2421066)
+---
+ hwcomposer/Android.bp         |  29 ++++-
+ hwcomposer/WaydroidWindow.cpp |   2 +-
+ hwcomposer/alien-manager.xml  | 237 ++++++++++++++++++++++++++++++++++
+ hwcomposer/alien-shell.cpp    | 184 ++++++++++++++++++++++++++
+ hwcomposer/alien-shell.h      |  82 ++++++++++++
+ hwcomposer/wayland-hwc.cpp    |  72 +++++++----
+ hwcomposer/wayland-hwc.h      |  23 ++++
+ 7 files changed, 603 insertions(+), 26 deletions(-)
+ create mode 100644 hwcomposer/alien-manager.xml
+ create mode 100644 hwcomposer/alien-shell.cpp
+ create mode 100644 hwcomposer/alien-shell.h
+
+diff --git a/hwcomposer/Android.bp b/hwcomposer/Android.bp
+index f057bda..3d48201 100644
+--- a/hwcomposer/Android.bp
++++ b/hwcomposer/Android.bp
+@@ -45,6 +45,7 @@ cc_library_shared {
+         "libxkbcommon",
+     ],
+     srcs: [
++        "alien-shell.cpp",
+         "extension.cpp",
+         "gralloc_handler.cpp",
+         "hwcomposer.cpp",
+@@ -72,8 +73,32 @@ cc_library_shared {
+         "-Wall",
+         "-Werror",
+     ],
+-    generated_sources: ["wayland_android_client_protocol_sources"],
+-    generated_headers: ["wayland_android_client_protocol_headers"],
++    generated_sources: [
++        "wayland_android_client_protocol_sources",
++        "alien_manager_client_protocol_sources",
++    ],
++    generated_headers: [
++        "wayland_android_client_protocol_headers",
++        "alien_manager_client_protocol_headers",
++    ],
++}
++
++// lipstick's alien_manager protocol (Sailfish OS): one compositor window per
++// Android app. alien-manager.xml is lipstick's protocol/alien-manager.xml,
++// unchanged, under the permissive licence in its <copyright> element.
++genrule {
++    name: "alien_manager_client_protocol_sources",
++    srcs: ["alien-manager.xml"],
++    tools: ["wayland_scanner"],
++    cmd: "$(location wayland_scanner) code < $(in) > $(out)",
++    out: ["alien-manager-client-protocol.c"],
++}
++genrule {
++    name: "alien_manager_client_protocol_headers",
++    srcs: ["alien-manager.xml"],
++    tools: ["wayland_scanner"],
++    cmd: "$(location wayland_scanner) client-header < $(in) > $(out)",
++    out: ["alien-manager-client-protocol.h"],
+ }
+ 
+ // Generate wayland-android protocol source file
+diff --git a/hwcomposer/WaydroidWindow.cpp b/hwcomposer/WaydroidWindow.cpp
+index f45bc81..a3cd2db 100644
+--- a/hwcomposer/WaydroidWindow.cpp
++++ b/hwcomposer/WaydroidWindow.cpp
+@@ -39,7 +39,7 @@ static const struct zwp_relative_pointer_v1_listener relative_pointer_listener =
+ Return<bool> WaydroidWindow::minimize(const hidl_string& packageName) {
+     char property[PROPERTY_VALUE_MAX];
+ 
+-    if (!mDisplay->wm_base)
++    if (!mDisplay->wm_base && !alien_shell_enabled(mDisplay))
+         return false;
+ 
+     property_get("waydroid.active_apps", property, "Waydroid");
+diff --git a/hwcomposer/alien-manager.xml b/hwcomposer/alien-manager.xml
+new file mode 100644
+index 0000000..08a779f
+--- /dev/null
++++ b/hwcomposer/alien-manager.xml
+@@ -0,0 +1,237 @@
++<protocol name="alien_manager">
++    <copyright>
++        Copyright (c) 2014 Jolla Ltd.
++
++        Permission to use, copy, modify, distribute, and sell this
++        software and its documentation for any purpose is hereby granted
++        without fee, provided that the above copyright notice appear in
++        all copies and that both that copyright notice and this permission
++        notice appear in supporting documentation, and that the name of
++        the copyright holders not be used in advertising or publicity
++        pertaining to distribution of the software without specific,
++        written prior permission.  The copyright holders make no
++        representations about the suitability of this software for any
++        purpose.  It is provided "as is" without express or implied
++        warranty.
++
++        THE COPYRIGHT HOLDERS DISCLAIM ALL WARRANTIES WITH REGARD TO THIS
++        SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND
++        FITNESS, IN NO EVENT SHALL THE COPYRIGHT HOLDERS BE LIABLE FOR ANY
++        SPECIAL, INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
++        WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN
++        AN ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION,
++        ARISING OUT OF OR IN CONNECTION WITH THE USE OR PERFORMANCE OF
++        THIS SOFTWARE.
++    </copyright>
++
++    <interface name="alien_manager" version="2">
++        <description summary="manager interface for alien clients">
++            This global interface is used by alien clients to integrate
++            with the shell.
++        </description>
++
++        <request name="destroy" type="destructor">
++            <description summary="destroy the manager">
++                Destroy this alien_manager. All its alien_client children
++                are inactive and should be destroyed by the client.
++            </description>
++        </request>
++
++        <request name="create_alien_client">
++            <description summary="create a new alien_client handle">
++                This request creates a new alien_client. For each
++                alien_client there should be a real alien application
++                associated with it.
++                The package parameter should be the android package of
++                the external application.
++            </description>
++            <arg name="id" type="new_id" interface="alien_client"/>
++            <arg name="package" type="string"/>
++        </request>
++
++        <request name="pong">
++            <description summary="respond to a ping event">
++                A client must respond to a ping event with a pong request or
++                the client may be deemed unresponsive.
++            </description>
++            <arg name="serial" type="uint"/>
++        </request>
++
++        <event name="ping">
++            <description summary="ping client">
++                A client must respond to a ping event with a pong request or
++                the client may be deemed unresponsive.
++            </description>
++            <arg name="serial" type="uint"/>
++        </event>
++    </interface>
++
++    <interface name="alien_client" version="2">
++        <description summary="alien client metadata interface">
++            Interface used to associate one or more wl_surfaces with an
++            external alien application.
++        </description>
++
++        <request name="destroy" type="destructor">
++            <description summary="destroy this alien_client">
++                Destroy this alien_client. All its alien_surface children
++                are unmapped and become inactive and should be destroyed
++                by the client.
++            </description>
++        </request>
++
++        <request name="get_alien_surface">
++            <description summary="create a new alien_surface">
++                Extend 'surface' with the alien_surface role.
++
++                If the surface has a role already a protocol error will
++                be raised.
++            </description>
++            <arg name="id" type="new_id" interface="alien_surface"/>
++            <arg name="surface" type="object" interface="wl_surface"/>
++        </request>
++
++        <event name="oom_score">
++            <description summary="the oom score for the client">
++                After receiving this event the client should set the
++                oom score for the real application to the given value.
++            </description>
++            <arg name="score" type="int"/>
++        </event>
++    </interface>
++
++    <interface name="alien_surface" version="2">
++        <description summary="main window interface for alien clients">
++            This interface extends a basic wl_surface with additional metadata
++            needed to map it on screen.
++
++            If its wl_surface is destroyed, an alien_surface becomes inactive
++            but will not be automatically destroyed.
++        </description>
++
++        <request name="destroy" type="destructor">
++            <description summary="delete surface">
++                Deletes the surface and invalidates its object ID.
++
++                The wl_surface loses its role, and all the associated properties.
++                The surface is unmapped.
++            </description>
++        </request>
++
++        <request name="set_title">
++            <description summary="set surface title">
++                Set a short title for the surface.
++
++                This string may be used to identify the surface in a task bar,
++                window list, or other user interface elements provided by the
++                compositor.
++
++                The string must be encoded in UTF-8.
++            </description>
++            <arg name="title" type="string"/>
++        </request>
++
++        <enum name="state">
++            <description summary="types of state on the surface">
++                The different state values used on the surface. They are paired with
++                the configure event to ensure that both the client and the compositor
++                setting the state can be synchronized.
++
++                States set in this way are double-buffered. They will get applied on
++                the next commit.
++            </description>
++            <entry name="hidden" value="1" summary="the surface is not visible">
++                The surface is hidden, it should stop drawing and free memory
++                if possible.
++            </entry>
++            <entry name="cover" value="2" summary="the surface is used as a cover">
++                The surface is being used as a non-fullscreen cover, and cannot
++                receive input.
++            </entry>
++        </enum>
++
++        <event name="configure">
++            <description summary="suggest a surface change">
++                The configure event asks the client to resize its surface.
++
++                The width and height arguments specify a hint to the window
++                about how its surface should be resized in surface local
++                coordinates. The states listed in the event specify additional
++                information about the surface.
++
++                A client should send an ack_configure request with the serial
++                sent in this configure event before attaching a new buffer.
++
++                If the client receives multiple configure events before it
++                can respond to one, it is free to discard all but the last
++                event it received.
++            </description>
++            <arg name="width" type="uint"/>
++            <arg name="height" type="uint"/>
++            <arg name="states" type="array"/>
++            <arg name="serial" type="uint"/>
++        </event>
++
++        <request name="ack_configure">
++            <description summary="ack a configure event">
++                When a configure event is received, a client should then ack it
++                using the ack_configure request to ensure that the compositor
++                knows the client has seen the event.
++
++                By this point, the state is confirmed, and the next attach should
++                contain the buffer drawn for the configure event you are acking.
++            </description>
++            <arg name="serial" type="uint"/>
++        </request>
++
++        <request name="request_state">
++            <description summary="request a surface change">
++                Ask the compositor to send a configure event with the
++                requested states. The compositor is free to ignore the
++                request, or to send a different states value than the
++                one requested.
++                The value of the 'serial' argument should be the last serial
++                the client received in an event.
++            </description>
++            <arg name="states" type="array"/>
++            <arg name="serial" type="uint" summary="serial for focus stealing prevenction"/>
++        </request>
++
++        <request name="set_minimized">
++            <description summary="ask the server to minimize the surface">
++                By calling this request the client asks the compositor to minimize
++                this surface. The actual behavior is compositor specific, the client
++                should not assume this surface is going to be unmapped.
++            </description>
++        </request>
++
++        <request name="terminated">
++          <description summary="notifies that the application terminated abnormally">
++                This notifies that the application associated with the surface has
++                terminated abnormally.
++          </description>
++        </request>
++
++        <request name="set_category" since="2">
++            <description summary="set the shell window category">
++                Associate this surface with a shell window category. The category
++                is used by the compositor to choose which layer the window is
++                stacked in.
++
++                The string must be encoded in UTF-8. Known values include "call".
++                This request must be sent before the surface is mapped.
++            </description>
++            <arg name="category" type="string"/>
++        </request>
++
++        <event name="close">
++            <description summary="request to close this surface">
++                This event requests the client to destroy this surface. The client is
++                free to choose if it wants to quit or to just destroy this surface and
++                keep running, however if the client ignores the request or takes too
++                much time to destroy the surface the server may decide to forcefully
++                kill it.
++            </description>
++        </event>
++    </interface>
++</protocol>
+diff --git a/hwcomposer/alien-shell.cpp b/hwcomposer/alien-shell.cpp
+new file mode 100644
+index 0000000..78de5d1
+--- /dev/null
++++ b/hwcomposer/alien-shell.cpp
+@@ -0,0 +1,184 @@
++/*
++ * Copyright © 2026 The Waydroid for Sailfish OS contributors.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining
++ * a copy of this software and associated documentation files (the
++ * "Software"), to deal in the Software without restriction, including
++ * without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sublicense, and/or sell copies of the Software, and to
++ * permit persons to whom the Software is furnished to do so, subject to
++ * the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the
++ * next paragraph) shall be included in all copies or substantial
++ * portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT.  IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
++ * BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
++ * ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++ * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++#include "alien-shell.h"
++
++#include "wayland-hwc.h"
++
++#include <algorithm>
++
++#include <cutils/properties.h>
++#include <log/log.h>
++#include <wayland-client.h>
++
++#include "alien-manager-client-protocol.h"
++
++static void
++alien_manager_handle_ping(void *, struct alien_manager *manager, uint32_t serial)
++{
++    alien_manager_pong(manager, serial);
++}
++
++static const struct alien_manager_listener alien_manager_listener = {
++    alien_manager_handle_ping,
++};
++
++static void
++alien_client_handle_oom_score(void *data, struct alien_client *, int32_t score)
++{
++    auto ref = static_cast<struct alien_client_ref *>(data);
++    ref->oom_score = score;
++}
++
++static const struct alien_client_listener alien_client_listener = {
++    alien_client_handle_oom_score,
++};
++
++static void
++alien_surface_handle_configure(void *data, struct alien_surface *surface,
++                               uint32_t width, uint32_t height,
++                               struct wl_array *states, uint32_t serial)
++{
++    auto window = static_cast<struct window *>(data);
++
++    bool hidden = false;
++    bool cover = false;
++    const auto *state = static_cast<const uint32_t *>(states->data);
++    for (size_t i = 0; i < states->size / sizeof(uint32_t); i++) {
++        if (state[i] == ALIEN_SURFACE_STATE_HIDDEN)
++            hidden = true;
++        else if (state[i] == ALIEN_SURFACE_STATE_COVER)
++            cover = true;
++    }
++    window->alien_hidden = hidden;
++    window->alien_cover = cover;
++
++    handle_window_size(window, static_cast<int32_t>(width), static_cast<int32_t>(height));
++
++    alien_surface_ack_configure(surface, serial);
++    window->configured = true;
++}
++
++static void
++alien_surface_handle_close(void *data, struct alien_surface *)
++{
++    handle_window_close(static_cast<struct window *>(data));
++}
++
++static const struct alien_surface_listener alien_surface_listener = {
++    alien_surface_handle_configure,
++    alien_surface_handle_close,
++};
++
++void
++alien_shell_bind(struct display *display, struct wl_registry *registry,
++                 uint32_t id, uint32_t version)
++{
++    if (!property_get_bool("persist.waydroid.alien_windows", true)) {
++        ALOGI("alien_manager offered, but persist.waydroid.alien_windows is false");
++        return;
++    }
++    display->alien_manager = static_cast<struct alien_manager *>(
++            wl_registry_bind(registry, id, &alien_manager_interface, std::min(version, 2U)));
++    alien_manager_add_listener(display->alien_manager, &alien_manager_listener, display);
++    ALOGI("Using the compositor's alien_manager for app windows");
++}
++
++void
++alien_shell_unbind(struct display *display)
++{
++    // Clients go with their last window (alien_shell_destroy_surface)
++    if (display->alien_manager) {
++        alien_manager_destroy(display->alien_manager);
++        display->alien_manager = nullptr;
++    }
++}
++
++bool
++alien_shell_enabled(const struct display *display)
++{
++    return display->alien_manager != nullptr;
++}
++
++bool
++alien_shell_create_surface(struct window *window, const std::string &package)
++{
++    struct display *display = window->display;
++
++    // std::map keeps the element's address, which the client's listener uses
++    auto &ref = display->alien_clients[package];
++    if (!ref.client) {
++        ref.client = alien_manager_create_alien_client(display->alien_manager, package.c_str());
++        if (!ref.client) {
++            display->alien_clients.erase(package);
++            return false;
++        }
++        alien_client_add_listener(ref.client, &alien_client_listener, &ref);
++    }
++
++    window->alien_surface = alien_client_get_alien_surface(ref.client, window->surface);
++    if (!window->alien_surface) {
++        if (ref.windows == 0) {
++            alien_client_destroy(ref.client);
++            display->alien_clients.erase(package);
++        }
++        return false;
++    }
++    ref.windows++;
++    window->alien_package = package;
++    alien_surface_add_listener(window->alien_surface, &alien_surface_listener, window);
++    return true;
++}
++
++void
++alien_shell_destroy_surface(struct window *window)
++{
++    if (!window->alien_surface)
++        return;
++
++    alien_surface_destroy(window->alien_surface);
++    window->alien_surface = nullptr;
++
++    struct display *display = window->display;
++    auto it = display->alien_clients.find(window->alien_package);
++    if (it != display->alien_clients.end() && --it->second.windows == 0) {
++        alien_client_destroy(it->second.client);
++        display->alien_clients.erase(it);
++    }
++}
++
++void
++alien_shell_set_title(struct window *window, const char *title)
++{
++    alien_surface_set_title(window->alien_surface, title);
++}
++
++void
++alien_shell_minimize(struct window *window)
++{
++    alien_surface_set_minimized(window->alien_surface);
++    wl_surface_commit(window->surface);
++    wl_display_flush(window->display->display);
++}
+diff --git a/hwcomposer/alien-shell.h b/hwcomposer/alien-shell.h
+new file mode 100644
+index 0000000..5f9a40e
+--- /dev/null
++++ b/hwcomposer/alien-shell.h
+@@ -0,0 +1,82 @@
++/*
++ * Copyright © 2026 The Waydroid for Sailfish OS contributors.
++ *
++ * Permission is hereby granted, free of charge, to any person obtaining
++ * a copy of this software and associated documentation files (the
++ * "Software"), to deal in the Software without restriction, including
++ * without limitation the rights to use, copy, modify, merge, publish,
++ * distribute, sublicense, and/or sell copies of the Software, and to
++ * permit persons to whom the Software is furnished to do so, subject to
++ * the following conditions:
++ *
++ * The above copyright notice and this permission notice (including the
++ * next paragraph) shall be included in all copies or substantial
++ * portions of the Software.
++ *
++ * THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
++ * EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF
++ * MERCHANTABILITY, FITNESS FOR A PARTICULAR PURPOSE AND
++ * NONINFRINGEMENT.  IN NO EVENT SHALL THE AUTHORS OR COPYRIGHT HOLDERS
++ * BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN
++ * ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN
++ * CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
++ * SOFTWARE.
++ */
++
++/*
++ * Windows through lipstick's alien_manager protocol (Sailfish OS).
++ *
++ * Sailfish OS's compositor ties a window to an app by the window's process.
++ * All of Waydroid's windows come from this one process, so with xdg-shell
++ * the home screen cannot tell the Android apps apart. For Android apps
++ * lipstick has alien_manager instead: a window made through an alien_client
++ * created with a package name gets that package as its class name, and the
++ * home screen matches it with the launcher whose desktop file has
++ * X-apkd-packageName=<package>. Every Android app then is its own app in
++ * the app switcher, with its own cover.
++ *
++ * One alien_client per Android package, shared by the package's windows
++ * (tasks). Used instead of xdg_wm_base when the compositor offers
++ * alien_manager; set persist.waydroid.alien_windows=false to keep xdg-shell.
++ */
++
++#pragma once
++
++#include <cstdint>
++#include <string>
++
++struct display;
++struct window;
++struct wl_registry;
++struct alien_client;
++
++// An alien_client and the number of windows that use it.
++struct alien_client_ref {
++    struct alien_client *client = nullptr;
++    unsigned int windows = 0;
++    // Last oom_score from the compositor (its background-killing priority
++    // for the app); not passed on to Android yet.
++    int32_t oom_score = 0;
++};
++
++// Binds alien_manager from the registry, unless disabled by the property.
++void alien_shell_bind(struct display *display, struct wl_registry *registry,
++                      uint32_t id, uint32_t version);
++
++// Releases alien_manager on display teardown. Clients stay until their
++// last window is destroyed.
++void alien_shell_unbind(struct display *display);
++
++// Whether new windows are made as alien surfaces.
++bool alien_shell_enabled(const struct display *display);
++
++// Makes window->surface the alien surface of the Android package.
++// Call with display->windowsMutex held.
++bool alien_shell_create_surface(struct window *window, const std::string &package);
++
++// Destroys the window's alien surface, and the package's alien_client with
++// its last window. Call with display->windowsMutex held.
++void alien_shell_destroy_surface(struct window *window);
++
++void alien_shell_set_title(struct window *window, const char *title);
++void alien_shell_minimize(struct window *window);
+diff --git a/hwcomposer/wayland-hwc.cpp b/hwcomposer/wayland-hwc.cpp
+index c75d93c..6110863 100644
+--- a/hwcomposer/wayland-hwc.cpp
++++ b/hwcomposer/wayland-hwc.cpp
+@@ -198,41 +198,47 @@ do_hotplug(struct display *display) {
+     }
+ }
+ 
+-static void
+-xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
+-                              int32_t width, int32_t height,
+-                              struct wl_array *)
++bool
++handle_window_size(struct window *window, int32_t width, int32_t height)
+ {
+-    struct window *window = (struct window *)data;
+     struct display *display = window->display;
+ 
+     if (width <= 1 || height <= 1) {
+ 		/* Compositor is deferring to us */
+         /* or invalid during calibration */
+-		return;
++		return false;
+ 	}
+ 
+     display->req_width = width;
+     display->req_height = height;
+ 
+-    if (display->height && display->width) {
+-        int old_width = display->width;
+-        int old_height = display->height;
+-        choose_width_height(display, width, height);
+-        if (display->wm_base)
+-            xdg_surface_set_window_geometry(window->xdg_surface, 0, 0, display->width, display->height);
+-        if (display->width != old_width || display->height != old_height)
+-            do_hotplug(display);
+-    }
++    if (!display->height || !display->width)
++        return false;
++
++    int old_width = display->width;
++    int old_height = display->height;
++    choose_width_height(display, width, height);
++    if (window->xdg_surface)
++        xdg_surface_set_window_geometry(window->xdg_surface, 0, 0, display->width, display->height);
++    if (display->width != old_width || display->height != old_height)
++        do_hotplug(display);
++    return true;
+ }
+ 
+ static void
+-send_key_event(display *data, uint32_t key, wl_keyboard_key_state state);
++xdg_toplevel_handle_configure(void *data, struct xdg_toplevel *,
++                              int32_t width, int32_t height,
++                              struct wl_array *)
++{
++    handle_window_size(static_cast<struct window *>(data), width, height);
++}
+ 
+ static void
+-xdg_toplevel_handle_close(void *data, struct xdg_toplevel *)
++send_key_event(display *data, uint32_t key, wl_keyboard_key_state state);
++
++void
++handle_window_close(struct window *window)
+ {
+-    struct window *window = (struct window *)data;
+     struct display *display = window->display;
+ 
+     // simulate user input to restart idle timeout (TODO: find a better way)
+@@ -261,6 +267,12 @@ xdg_toplevel_handle_close(void *data, struct xdg_toplevel *)
+     display->windows.erase(key);
+ }
+ 
++static void
++xdg_toplevel_handle_close(void *data, struct xdg_toplevel *)
++{
++    handle_window_close(static_cast<struct window *>(data));
++}
++
+ static const struct xdg_toplevel_listener xdg_toplevel_listener = {
+     xdg_toplevel_handle_configure,
+     xdg_toplevel_handle_close,
+@@ -387,7 +399,10 @@ void window::reset_per_set_state() {
+ }
+ 
+ void window::set_maximize(bool enabled) {
+-    if (xdg_toplevel) {
++    if (alien_surface) {
++        // The compositor always gives alien surfaces the whole screen
++        return;
++    } else if (xdg_toplevel) {
+         if (enabled) {
+             xdg_toplevel_set_maximized(xdg_toplevel);
+         } else {
+@@ -404,7 +419,9 @@ void window::set_maximize(bool enabled) {
+ }
+ 
+ void window::set_title(const char* title) {
+-    if (xdg_toplevel) {
++    if (alien_surface) {
++        alien_shell_set_title(this, title);
++    } else if (xdg_toplevel) {
+         xdg_toplevel_set_title(xdg_toplevel, title);
+     } else {
+         assert(shell_surface);
+@@ -427,7 +444,9 @@ void window::set_app_id(std::string appID) {
+ }
+ 
+ void window::minimize() {
+-    if (xdg_toplevel) {
++    if (alien_surface) {
++        alien_shell_minimize(this);
++    } else if (xdg_toplevel) {
+         xdg_toplevel_set_minimized(xdg_toplevel);
+         wl_surface_commit(surface); // unclear if this is required
+         wl_display_flush(display->display);
+@@ -435,6 +454,7 @@ void window::minimize() {
+ }
+ 
+ window::~window() {
++    alien_shell_destroy_surface(this);
+     if (xdg_toplevel)
+         xdg_toplevel_destroy(xdg_toplevel);
+     if (xdg_surface)
+@@ -508,7 +528,9 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
+     // Is this the first window created?
+     bool calibrating = !display->height || !display->width;
+ 
+-    if (display->wm_base) {
++    if (alien_shell_enabled(display) && alien_shell_create_surface(window.get(), appID)) {
++        // One compositor window per Android app (alien-shell.h)
++    } else if (display->wm_base) {
+         window->xdg_surface =
+                 xdg_wm_base_get_xdg_surface(display->wm_base, window->surface);
+         assert(window->xdg_surface);
+@@ -586,7 +608,7 @@ window::create(struct display *display, bool use_subsurfaces, std::string appID,
+             window->set_maximize(false);
+     }
+ 
+-    if (display->wm_base)
++    if (window->xdg_surface)
+         xdg_surface_set_window_geometry(window->xdg_surface, 0, 0, display->width, display->height);
+ 
+     struct wl_region *region = wl_compositor_create_region(display->compositor);
+@@ -1909,6 +1931,8 @@ registry_handle_global(void *data, struct wl_registry *registry,
+     } else if(strcmp(interface, "wl_shell") == 0) {
+         d->shell = (struct wl_shell *)wl_registry_bind(
+                 registry, id, &wl_shell_interface, 1);
++    } else if (strcmp(interface, "alien_manager") == 0) {
++        alien_shell_bind(d, registry, id, version);
+     } else if (strcmp(interface, "wl_seat") == 0) {
+         d->seat = (struct wl_seat*)wl_registry_bind(registry, id,
+                 &wl_seat_interface, std::min(version, (uint32_t)WL_POINTER_AXIS_SOURCE_SINCE_VERSION));
+@@ -2146,6 +2170,8 @@ destroy_display(struct display *display)
+     if (display->wm_base)
+         xdg_wm_base_destroy(display->wm_base);
+ 
++    alien_shell_unbind(display);
++
+     if (display->shell)
+         wl_shell_destroy(display->shell);
+ 
+diff --git a/hwcomposer/wayland-hwc.h b/hwcomposer/wayland-hwc.h
+index 82ebbd5..f1c9a82 100644
+--- a/hwcomposer/wayland-hwc.h
++++ b/hwcomposer/wayland-hwc.h
+@@ -53,6 +53,8 @@
+ #include <wayland-util.h>
+ #include <wayland-client.h>
+ 
++#include "alien-shell.h"
++
+ #define EGL_EGLEXT_PROTOTYPES
+ #include <EGL/egl.h>
+ #include <EGL/eglext.h>
+@@ -189,6 +191,12 @@ struct window {
+     struct xdg_surface *xdg_surface;
+     struct xdg_toplevel *xdg_toplevel;
+ 
++    /* lipstick's alien_manager (alien-shell.h) */
++    struct alien_surface *alien_surface;
++    std::string alien_package;
++    std::atomic<bool> alien_hidden;
++    std::atomic<bool> alien_cover;
++
+     /* Used for the background color */
+     bool dedicated_background_surface;
+     struct wl_surface *surface;
+@@ -386,10 +394,25 @@ struct display {
+     bool isMaximized;
+     sp<IWaydroidTask> task;
+ 
++    /* lipstick's alien_manager (alien-shell.h); clients by Android package,
++     * changed only with windowsMutex held */
++    struct alien_manager *alien_manager;
++    std::map<std::string, alien_client_ref> alien_clients;
++
+     const hwc_procs_t *procs;
+     bool needHotplug;
+ };
+ 
++/* A shell's configure event: applies the size the compositor gives the
++ * window. Returns whether the display has a size yet. */
++bool
++handle_window_size(struct window *window, int32_t width, int32_t height);
++
++/* A shell's close event: ends the window's Android task and drops the
++ * window. Takes windowsMutex itself; call without it. */
++void
++handle_window_close(struct window *window);
++
+ void
+ handle_relative_motion(void *data, struct zwp_relative_pointer_v1*,
+         uint32_t, uint32_t, wl_fixed_t dx, wl_fixed_t dy, wl_fixed_t, wl_fixed_t);
+-- 
+2.53.0
+

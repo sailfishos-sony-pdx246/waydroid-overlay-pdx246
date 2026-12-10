@@ -1,0 +1,42 @@
+From e0f549563c0d12aa1d2e58f249cbc3f4250047ba Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <noreply@anthropic.com>
+Date: Tue, 24 Nov 2026 22:59:13 +0200
+Subject: [PATCH 18/21] Alien windows: the app stays on top when the display
+ goes off
+
+Lipstick hides the app's window when the display goes off, which is
+not the user leaving the app. Android's home was shown then, so the app
+was stopped and moved behind it, and brought back with moveTaskToFront
+after unlocking. With waydroid.host_display_on=0 (set by
+SailfishKeyboard's HostDisplay, which also puts Android to sleep) the
+app stays on top, as on a phone and in App Support, and resumes as it
+was when the display comes on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit de21a6293540ca002b14b1acf54c895997f357a0)
+---
+ hwcomposer/alien-shell.cpp | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/hwcomposer/alien-shell.cpp b/hwcomposer/alien-shell.cpp
+index e808607..19e4fa8 100644
+--- a/hwcomposer/alien-shell.cpp
++++ b/hwcomposer/alien-shell.cpp
+@@ -246,6 +246,14 @@ alien_show_home_when_due(struct display *display)
+     if (!at || monotonic_ns() < at || !display->task_1_1)
+         return;
+     display->alien_home_at = 0;
++    // The compositor hides the app's window also when the host's display
++    // goes off (SailfishKeyboard's HostDisplay sets this, and Android goes
++    // to sleep): the app stays on top, as on a phone, and is resumed as it
++    // was when the display comes on again
++    if (!property_get_bool("waydroid.host_display_on", true)) {
++        ALOGI("The display went off: the app on screen stays on top");
++        return;
++    }
+     {
+         std::scoped_lock lock(display->windowsMutex);
+         for (auto &it : display->windows) {
+-- 
+2.53.0
+

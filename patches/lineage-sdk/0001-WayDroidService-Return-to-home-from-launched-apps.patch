@@ -1,0 +1,45 @@
+From 28cb55aa6c7e8a73b0f92014a7b94a1783806a41 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <noreply@anthropic.com>
+Date: Tue, 24 Nov 2026 03:18:52 +0200
+Subject: [PATCH 1/2] WayDroidService: Return to home from launched apps
+
+Waydroid's apps are launched from the host's launcher, and each is
+shown in a window of its own. Launch them with
+FLAG_ACTIVITY_TASK_ON_HOME so that Back from a task's root shows
+Android's home, which the host takes as leaving the app, instead of
+the app that ran before it. Android also keeps its home right behind
+such a task whenever the task is brought to the front again.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: Icb7b83546f8f7288b021dcbccf1784a61bb4a33b
+---
+ .../org/lineageos/platform/internal/WayDroidService.java    | 6 +++++-
+ 1 file changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java b/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
+index 827bf7e..e40c66b 100644
+--- a/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
++++ b/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
+@@ -600,6 +600,10 @@ public class WayDroidService extends LineageSystemService {
+             if (launchIntent == null) {
+                 return;
+             }
++            // Apps are launched from the host's launcher: Back from the
++            // task's root returns to Android's home, which the host shows
++            // as its own home, instead of to whichever app ran before
++            launchIntent.addFlags(Intent.FLAG_ACTIVITY_TASK_ON_HOME);
+ 
+             mContext.startActivity(launchIntent);
+         }
+@@ -614,7 +618,7 @@ public class WayDroidService extends LineageSystemService {
+                 i = new Intent(action);
+             else
+                 i = new Intent(action, Uri.parse(uri));
+-            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
++            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK | Intent.FLAG_ACTIVITY_TASK_ON_HOME);
+ 
+             ResolveInfo ri = mPm.resolveActivity(i, 0);
+             try {
+-- 
+2.53.0
+

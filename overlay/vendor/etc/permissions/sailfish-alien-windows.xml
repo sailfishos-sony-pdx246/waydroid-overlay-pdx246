@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Sailfish OS shows every Android app as a window of its own, with no
+     picture-in-picture: Android offers none, so an app does not keep
+     playing in a hidden picture-in-picture window. -->
+<permissions>
+    <unavailable-feature name="android.software.picture_in_picture" />
+</permissions>

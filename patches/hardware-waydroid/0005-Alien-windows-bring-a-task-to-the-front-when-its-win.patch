@@ -1,0 +1,93 @@
+From 9eab9b9d92a728437002621b9d6153ae14994f3f Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <noreply@anthropic.com>
+Date: Tue, 24 Nov 2026 01:57:30 +0200
+Subject: [PATCH 05/21] Alien windows: bring a task to the front when its
+ window is shown
+
+Lipstick does not give an alien window keyboard focus when it is shown
+from the app switcher, so the task stayed behind Android's home screen
+and the window kept showing its last frame. A configure without the
+hidden and cover states for a window whose task is not drawn now calls
+setFocusedTask().
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 4af3556d56c946e378005c964536614a57cd6a28)
+---
+ hwcomposer/alien-shell.cpp | 33 ++++++++++++++++++++++++++-------
+ 1 file changed, 26 insertions(+), 7 deletions(-)
+
+diff --git a/hwcomposer/alien-shell.cpp b/hwcomposer/alien-shell.cpp
+index ff66bc9..463204b 100644
+--- a/hwcomposer/alien-shell.cpp
++++ b/hwcomposer/alien-shell.cpp
+@@ -30,6 +30,7 @@
+ #include <algorithm>
+ #include <cerrno>
+ #include <cmath>
++#include <cstdint>
+ #include <cstdlib>
+ 
+ #include <cutils/properties.h>
+@@ -38,6 +39,20 @@
+ 
+ #include "alien-manager-client-protocol.h"
+ 
++// The Android task of a window; "0" and "none" are not tasks
++static bool
++window_task_id(const struct window *window, uint32_t *taskID)
++{
++    const char *id = window->taskID.c_str();
++    char *end = nullptr;
++    errno = 0;
++    unsigned long value = std::strtoul(id, &end, 10);
++    if (errno || end == id || *end || value == 0 || value > UINT32_MAX)
++        return false;
++    *taskID = static_cast<uint32_t>(value);
++    return true;
++}
++
+ static void
+ alien_manager_handle_ping(void *, struct alien_manager *manager, uint32_t serial)
+ {
+@@ -78,6 +93,14 @@ alien_surface_handle_configure(void *data, struct alien_surface *surface,
+     window->alien_hidden = hidden;
+     window->alien_cover = cover;
+ 
++    // Shown by the compositor (app switcher, launcher) while Android draws
++    // another task: bring this one to the front. Not during window::create,
++    // which holds windowsMutex: a new window's task is not backgrounded.
++    uint32_t taskID;
++    if (!hidden && !cover && window->alien_backgrounded && window->display->task
++        && window_task_id(window, &taskID))
++        window->display->task->setFocusedTask(taskID);
++
+     struct display *display = window->display;
+     if (!display->width || !display->height) {
+         // Calibration (the first window): the compositor's size for it is
+@@ -196,12 +219,8 @@ alien_shell_resize_task(struct window *window)
+     int32_t width = window->alien_width ? window->alien_width : display->width;
+     int32_t height = window->alien_height ? window->alien_height : display->height;
+ 
+-    // A task's window; "0" and "none" are not tasks
+-    const char *id = window->taskID.c_str();
+-    char *end = nullptr;
+-    errno = 0;
+-    unsigned long taskID = std::strtoul(id, &end, 10);
+-    if (errno || end == id || *end || taskID == 0)
++    uint32_t taskID;
++    if (!window_task_id(window, &taskID))
+         return;
+ 
+     int32_t w = static_cast<int32_t>(std::floor(width * display->scale));
+@@ -212,7 +231,7 @@ alien_shell_resize_task(struct window *window)
+     window->alien_task_height = h;
+ 
+     // oneway: no call into Android waits here (windowsMutex may be held)
+-    display->task_1_1->resizeTask(static_cast<uint32_t>(taskID), 0, 0, w, h);
++    display->task_1_1->resizeTask(taskID, 0, 0, w, h);
+ }
+ 
+ void
+-- 
+2.53.0
+

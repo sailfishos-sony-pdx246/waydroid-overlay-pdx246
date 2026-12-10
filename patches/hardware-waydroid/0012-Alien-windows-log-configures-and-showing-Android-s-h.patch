@@ -1,0 +1,72 @@
+From f4237163f27791a5675039747ff79d9658e3c3e0 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <noreply@anthropic.com>
+Date: Tue, 24 Nov 2026 10:23:49 +0200
+Subject: [PATCH 12/21] Alien windows: log configures and showing Android's
+ home
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit e66b5edc33ddcd8f2932717a13e352591dd89318)
+---
+ hwcomposer/alien-shell.cpp                   |  3 +++
+ interfaces/task/1.0/default/WaydroidTask.cpp | 14 +++++++++++---
+ 2 files changed, 14 insertions(+), 3 deletions(-)
+
+diff --git a/hwcomposer/alien-shell.cpp b/hwcomposer/alien-shell.cpp
+index 5a030f9..4cc8424 100644
+--- a/hwcomposer/alien-shell.cpp
++++ b/hwcomposer/alien-shell.cpp
+@@ -119,6 +119,8 @@ alien_surface_handle_configure(void *data, struct alien_surface *surface,
+     // a cover is not closed when Android's home comes up, multi-window.cpp).
+     // Shortly after, unless a window is shown in the meantime: switching to
+     // another Android app brings that one to the front instead.
++    ALOGD("configure %s: hidden %d cover %d (was shown %d)", window->alien_package.c_str(),
++          hidden, cover, was_shown);
+     if (was_shown && (hidden || cover)) {
+         display->alien_home_at = monotonic_ns() + ALIEN_HOME_DELAY_NS;
+     } else if (!hidden && !cover) {
+@@ -252,6 +254,7 @@ alien_show_home_when_due(struct display *display)
+                 return;
+         }
+     }
++    ALOGI("The app on screen was minimized: showing Android's home");
+     display->task_1_1->showHome(); // oneway
+ }
+ 
+diff --git a/interfaces/task/1.0/default/WaydroidTask.cpp b/interfaces/task/1.0/default/WaydroidTask.cpp
+index 57ee0ff..5b38f6e 100644
+--- a/interfaces/task/1.0/default/WaydroidTask.cpp
++++ b/interfaces/task/1.0/default/WaydroidTask.cpp
+@@ -14,8 +14,12 @@
+  * limitations under the License.
+  */
+ 
++#define LOG_TAG "WaydroidTask"
++
+ #include "WaydroidTask.h"
+ 
++#include <log/log.h>
++
+ #include <android/api-level.h>
+ #include <utils/String16.h>
+ #include <utils/String8.h>
+@@ -107,10 +111,14 @@ static constexpr int32_t ACTIVITY_TYPE_HOME = 2;
+ Return<void> WaydroidTask::showHome() {
+     std::vector<int32_t> homeTasks;
+     sp<IActivityTaskManager> atm = activityTaskManager();
+-    if (atm == nullptr
+-            || !atm->getRootTaskInfo(WINDOWING_MODE_UNDEFINED, ACTIVITY_TYPE_HOME, &homeTasks).isOk()
+-            || homeTasks.empty())
++    if (atm == nullptr)
+         return Void();
++    android::binder::Status status =
++            atm->getRootTaskInfo(WINDOWING_MODE_UNDEFINED, ACTIVITY_TYPE_HOME, &homeTasks);
++    if (!status.isOk() || homeTasks.empty()) {
++        ALOGW("No home task to show: %s", status.toString8().c_str());
++        return Void();
++    }
+     // The home root task's top task: the launcher's
+     atm->setFocusedTask(homeTasks.back());
+     return Void();
+-- 
+2.53.0
+

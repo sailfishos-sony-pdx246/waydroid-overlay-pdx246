@@ -1,0 +1,199 @@
+From eb5e078e8fc6ba73da8d3306da64b2f14f0bd632 Mon Sep 17 00:00:00 2001
+From: "Claude Opus 5.5" <noreply@anthropic.com>
+Date: Tue, 24 Nov 2026 02:29:53 +0200
+Subject: [PATCH 07/21] Alien windows: raise the app's window when Android is
+ asked to show it
+
+waydroid.active_apps is set to an app's package whenever Android is asked
+to show an app (waydroid app launch and app intent: launchers,
+notification actions), and every set changes the property's serial. A
+thread waits on it and asks the compositor to raise that app's window
+with alien_surface.request_state() and the serial of the compositor's
+last configure, which lipstick's focus stealing prevention requires.
+
+Lipstick raises windows matched to X-apkd-packageName launchers itself,
+but it does not match Waydroid's windows from the launcher grid (the
+launcher's D-Bus method is called instead), and the request also comes
+from notifications and other apps.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+(cherry picked from commit 35fc8b5e0aeda97001664cc50cacdbaeafc59431)
+---
+ hwcomposer/alien-shell.cpp | 87 ++++++++++++++++++++++++++++++++++++++
+ hwcomposer/alien-shell.h   |  4 ++
+ hwcomposer/wayland-hwc.cpp |  1 +
+ hwcomposer/wayland-hwc.h   |  7 +++
+ 4 files changed, 99 insertions(+)
+
+diff --git a/hwcomposer/alien-shell.cpp b/hwcomposer/alien-shell.cpp
+index b015436..728e201 100644
+--- a/hwcomposer/alien-shell.cpp
++++ b/hwcomposer/alien-shell.cpp
+@@ -32,8 +32,12 @@
+ #include <cmath>
+ #include <cstdint>
+ #include <cstdlib>
++#include <cstring>
++#include <ctime>
++#include <mutex>
+ 
+ #include <cutils/properties.h>
++#include <sys/system_properties.h>
+ #include <log/log.h>
+ #include <wayland-client.h>
+ 
+@@ -92,6 +96,7 @@ alien_surface_handle_configure(void *data, struct alien_surface *surface,
+     }
+     window->alien_hidden = hidden;
+     window->alien_cover = cover;
++    window->alien_serial = serial;
+ 
+     // Shown by the compositor (app switcher, launcher) while Android draws
+     // another task, or none: bring this one to the front. setFocusedTask()
+@@ -145,9 +150,91 @@ alien_shell_bind(struct display *display, struct wl_registry *registry,
+     ALOGI("Using the compositor's alien_manager for app windows");
+ }
+ 
++// Asks the compositor to show the window (it is hidden or a cover); lipstick
++// raises it if the serial is that of its last configure.
++static void
++alien_shell_raise(struct window *window)
++{
++    struct wl_array states;
++    wl_array_init(&states);
++    alien_surface_request_state(window->alien_surface, &states, window->alien_serial);
++    wl_array_release(&states);
++    wl_display_flush(window->display->display);
++}
++
++// waydroid.active_apps is set to an app's package whenever Android is asked
++// to show it ("waydroid app launch" and "app intent": the launchers,
++// notification actions); a set changes the property's serial even with the
++// same value. The compositor raises a window itself when it knows it is the
++// app's (lipstick matches X-apkd-packageName launchers), but the request
++// also comes from elsewhere, so the app's window asks to be raised. The
++// window of a task that Android draws comes first; a hidden task's window
++// brings its task to the front once shown (configure).
++static void *
++alien_raise_thread(void *data)
++{
++    auto display = static_cast<struct display *>(data);
++    const prop_info *pi = nullptr;
++    uint32_t serial = 0;
++    const struct timespec timeout = {1, 0};
++
++    while (display->alien_raise_running) {
++        if (!pi) {
++            pi = __system_property_find("waydroid.active_apps");
++            if (!pi) {
++                nanosleep(&timeout, nullptr);
++                continue;
++            }
++            // Waiting for serial 0 returns the current one: the baseline
++            if (!__system_property_wait(pi, 0, &serial, &timeout))
++                pi = nullptr;
++            continue;
++        }
++        uint32_t new_serial;
++        if (!__system_property_wait(pi, serial, &new_serial, &timeout))
++            continue;
++        serial = new_serial;
++
++        char package[PROP_VALUE_MAX];
++        property_get("waydroid.active_apps", package, "none");
++        if (!strcmp(package, "none") || !strcmp(package, "Waydroid"))
++            continue;
++
++        std::scoped_lock lock(display->windowsMutex);
++        struct window *target = nullptr;
++        for (auto &it : display->windows) {
++            struct window *window = it.second.get();
++            if (!window->alien_surface || window->alien_package != package)
++                continue;
++            if (!target || (target->alien_backgrounded && !window->alien_backgrounded))
++                target = window;
++        }
++        if (target && (target->alien_hidden || target->alien_cover))
++            alien_shell_raise(target);
++    }
++    return nullptr;
++}
++
++void
++alien_shell_start(struct display *display)
++{
++    if (!display->alien_manager)
++        return;
++    display->alien_raise_running = true;
++    if (pthread_create(&display->alien_raise_thread, nullptr, alien_raise_thread, display) != 0) {
++        ALOGE("Cannot start the alien window raise thread");
++        display->alien_raise_running = false;
++    }
++}
++
+ void
+ alien_shell_unbind(struct display *display)
+ {
++    if (display->alien_raise_running) {
++        display->alien_raise_running = false;
++        pthread_join(display->alien_raise_thread, nullptr);
++    }
++
+     // Clients go with their last window (alien_shell_destroy_surface)
+     if (display->alien_manager) {
+         alien_manager_destroy(display->alien_manager);
+diff --git a/hwcomposer/alien-shell.h b/hwcomposer/alien-shell.h
+index c1908cd..f8dd750 100644
+--- a/hwcomposer/alien-shell.h
++++ b/hwcomposer/alien-shell.h
+@@ -63,6 +63,10 @@ struct alien_client_ref {
+ void alien_shell_bind(struct display *display, struct wl_registry *registry,
+                       uint32_t id, uint32_t version);
+ 
++// Starts raising app windows on requests to show an app (after the
++// display's Wayland thread runs).
++void alien_shell_start(struct display *display);
++
+ // Releases alien_manager on display teardown. Clients stay until their
+ // last window is destroyed.
+ void alien_shell_unbind(struct display *display);
+diff --git a/hwcomposer/wayland-hwc.cpp b/hwcomposer/wayland-hwc.cpp
+index d39a984..112d8f7 100644
+--- a/hwcomposer/wayland-hwc.cpp
++++ b/hwcomposer/wayland-hwc.cpp
+@@ -2170,6 +2170,7 @@ create_display(const char *gralloc)
+     display->task = IWaydroidTask::getService();
+     if (display->task)
+         display->task_1_1 = ::vendor::waydroid::task::V1_1::IWaydroidTask::castFrom(display->task);
++    alien_shell_start(display);
+     return display;
+ }
+ 
+diff --git a/hwcomposer/wayland-hwc.h b/hwcomposer/wayland-hwc.h
+index df43ab1..a4ca8cc 100644
+--- a/hwcomposer/wayland-hwc.h
++++ b/hwcomposer/wayland-hwc.h
+@@ -204,6 +204,9 @@ struct window {
+     // The task has no layers (phone mode: only the top task is drawn); the
+     // window stays, with its last frame (multi-window.cpp)
+     bool alien_backgrounded;
++    // Serial of the compositor's last configure: request_state() must name
++    // it to be raised (lipstick's focus stealing prevention)
++    uint32_t alien_serial;
+ 
+     /* Used for the background color */
+     bool dedicated_background_surface;
+@@ -407,6 +410,10 @@ struct display {
+     /* lipstick's alien_manager (alien-shell.h); clients by Android package,
+      * changed only with windowsMutex held */
+     struct alien_manager *alien_manager;
++    // Raises an app's window when Android is asked to show the app
++    // (alien-shell.cpp); stopped by alien_shell_unbind()
++    pthread_t alien_raise_thread;
++    std::atomic<bool> alien_raise_running;
+     std::map<std::string, alien_client_ref> alien_clients;
+ 
+     const hwc_procs_t *procs;
+-- 
+2.53.0
+
