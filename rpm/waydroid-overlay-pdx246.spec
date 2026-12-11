@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 Name:       waydroid-overlay-pdx246
-Version:    0.1.1
+Version:    0.1.2
 Release:    1
 Summary:    Android parts for Waydroid's images: a window per Android app
 # The display driver includes MIT and HPND-sell-variant code (NOTICE)
@@ -30,8 +30,10 @@ built for:
   and the vendor image's VINTF manifest with the task HAL at 1.1.
 - no picture-in-picture for Android's apps.
 - org.lineageos.platform.jar: apps opened from Sailfish OS return to
-  Android's home on Back at their first screen, and notifications reach
-  Sailfish OS as Android shows them (messages, long texts, lines).
+  Android's home on Back at their first screen, notifications reach
+  Sailfish OS as Android shows them (messages, long texts, lines), and
+  the task HAL learns whether Android's recent apps still show a task
+  that ended, so that the window of a finished install dialog closes.
 A running Android keeps the parts it started with until its next start.
 
 %prep
