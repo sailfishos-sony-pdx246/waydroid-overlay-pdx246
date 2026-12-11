@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 Name:       waydroid-overlay-pdx246
-Version:    0.1.0
+Version:    0.1.1
 Release:    1
 Summary:    Android parts for Waydroid's images: a window per Android app
 # The display driver includes MIT and HPND-sell-variant code (NOTICE)
