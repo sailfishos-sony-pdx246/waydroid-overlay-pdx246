@@ -1,0 +1,99 @@
+From 5c40d590748b9538465481ad12c8cb7668dbc16f Mon Sep 17 00:00:00 2001
+From: Johannes Meyer zum Alten Borgloh <code@jzab.de>
+Date: Fri, 11 Dec 2026 09:07:04 +0100
+Subject: [PATCH 23/23] Alien windows: compose an app whose bottom layer does
+ not fill the screen
+
+The bottom layer of an app's window goes into the window's own surface,
+which stays at the window's origin (window::layer::set_position places
+only subsurfaces), and lipstick gives the window's touches to that
+surface, which the composer maps with the bottom layer's position
+(touch_handle_down). Firefox's page is a SurfaceView below its window
+that starts under the toolbar, at y=180: the page was drawn 180 pixels
+too high, a tap on the toolbar hit the page, and Back in Android's
+navigation bar landed below the screen. Taps on the page itself worked
+only because both errors cancelled out.
+
+SurfaceFlinger now composes the window's layers into its client target,
+as for video, when the bottom layer's frame is not the screen's.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hwcomposer/modes/multi-window.cpp | 25 ++++++++++++++++++++++++-
+ hwcomposer/modes/multi-window.h   |  5 +++--
+ 2 files changed, 27 insertions(+), 3 deletions(-)
+
+diff --git a/hwcomposer/modes/multi-window.cpp b/hwcomposer/modes/multi-window.cpp
+index 880de05..1d0e529 100644
+--- a/hwcomposer/modes/multi-window.cpp
++++ b/hwcomposer/modes/multi-window.cpp
+@@ -114,7 +114,8 @@ static bool shown_by_compositor(uint32_t format) {
+ // that go into it are its task's layers plus, outside the task's layer
+ // tree, its own (video and other SurfaceViews, "package/...") and
+ // Android's keyboard and navigation bar (get_window). When one of them is
+-// a buffer the compositor cannot show, SurfaceFlinger composes all of them
++// a buffer the compositor cannot show, or the bottom one does not fill the
++// screen (see below), SurfaceFlinger composes all of them
+ // into its client target (RGBA, in the layer's colour space), which then
+ // is the window's surface: the right colours, video below the app's
+ // window as Android stacks it, and the video in the app's cover. Only
+@@ -146,6 +147,7 @@ void multi_window_mode::choose_composed_layers(waydroid_hwc_composer_device_1 *p
+         return;
+ 
+     bool needed = false;
++    size_t bottom = contents->numHwLayers;
+     std::vector<bool> in_top(contents->numHwLayers, false);
+     for (size_t i = 0; i < contents->numHwLayers; ++i) {
+         if (!candidate(i))
+@@ -165,11 +167,32 @@ void multi_window_mode::choose_composed_layers(waydroid_hwc_composer_device_1 *p
+         if (!top)
+             continue;
+         in_top[i] = true;
++        if (bottom == contents->numHwLayers)
++            bottom = i;
+         const auto metadata = pdev->gralloc_handler.get_buffer_metadata(
+             pdev->display, &contents->hwLayers[i], i);
+         if (!shown_by_compositor(metadata.format))
+             needed = true;
+     }
++    // The bottom layer goes into the window's own surface, which stays at
++    // the window's origin (window::layer::set_position), and the compositor
++    // gives the window's touches to that surface: they are mapped with the
++    // bottom layer's position (touch_handle_down). A bottom layer that does
++    // not fill the screen would be drawn in the wrong place and shift every
++    // touch on the window: Firefox's page, a SurfaceView below its window,
++    // starts under its toolbar, so a tap on the toolbar hit the page and
++    // Back in the navigation bar landed below the screen.
++    if (!needed && bottom < contents->numHwLayers) {
++        const hwc_rect_t &frame = contents->hwLayers[bottom].displayFrame;
++        for (size_t i = 0; i < contents->numHwLayers; ++i) {
++            if (contents->hwLayers[i].compositionType != HWC_FRAMEBUFFER_TARGET)
++                continue;
++            const hwc_rect_t &screen = contents->hwLayers[i].displayFrame;
++            needed = frame.left != screen.left || frame.top != screen.top
++                || frame.right != screen.right || frame.bottom != screen.bottom;
++            break;
++        }
++    }
+     if (!needed)
+         return;
+ 
+diff --git a/hwcomposer/modes/multi-window.h b/hwcomposer/modes/multi-window.h
+index c87c089..392f3e7 100644
+--- a/hwcomposer/modes/multi-window.h
++++ b/hwcomposer/modes/multi-window.h
+@@ -41,8 +41,9 @@ class multi_window_mode : public waydroid_mode {
+                             split_layer_names_helper &infos, size_t count, bool prepared);
+     // Alien windows: the layers SurfaceFlinger composes into its client
+     // target for the window of the app on top (composed_key) because the
+-    // compositor cannot show one of them (needs_composition); that target
+-    // is then the window's only content
++    // compositor cannot show one of them, or the window's own surface
++    // cannot hold the bottom one (choose_composed_layers); that target is
++    // then the window's only content
+     std::vector<bool> composed;
+     std::string composed_key;
+     std::string composed_package;
+-- 
+2.53.0
+

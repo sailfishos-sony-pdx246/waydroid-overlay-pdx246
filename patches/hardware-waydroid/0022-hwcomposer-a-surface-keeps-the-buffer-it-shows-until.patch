@@ -1,0 +1,267 @@
+From 135c3ee577433be43bbb1e8f481eaf720ab37a4e Mon Sep 17 00:00:00 2001
+From: Johannes Meyer zum Alten Borgloh <code@jzab.de>
+Date: Fri, 11 Dec 2026 09:07:04 +0100
+Subject: [PATCH 22/23] hwcomposer: a surface keeps the buffer it shows until
+ it gets another
+
+At every geometry change the buffer cache (display::buffer_map)
+destroyed all its wl_buffers, also those still attached to the surfaces
+of windows in the background. Lipstick draws an app's cover in the app
+switcher from its texture of that buffer; once it makes the texture
+again (after the display was off, for example), the buffer is gone and
+the cover shows the wallpaper. Seen within minutes after an unlock, on
+the covers of Spotify, F-Droid and Firefox.
+
+Buffers are now shared: the cache, the surface that shows a buffer
+(surface_context::attached) and a window's snapshot each hold a
+reference. A surface keeps its buffer until it gets another one or is
+detached; the buffer it showed before goes into
+display::released_buffers, which hwc_set empties after the surfaces
+were committed with their new buffers and the requests flushed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ hwcomposer/hwcomposer.cpp          | 24 +++++++++++++-----------
+ hwcomposer/modes/multi-window.cpp  |  2 +-
+ hwcomposer/modes/waydroid_mode.cpp |  2 +-
+ hwcomposer/wayland-hwc.cpp         | 20 ++++++++++++++++----
+ hwcomposer/wayland-hwc.h           | 18 +++++++++++++++---
+ 5 files changed, 46 insertions(+), 20 deletions(-)
+
+diff --git a/hwcomposer/hwcomposer.cpp b/hwcomposer/hwcomposer.cpp
+index aa1a9d7..3712430 100644
+--- a/hwcomposer/hwcomposer.cpp
++++ b/hwcomposer/hwcomposer.cpp
+@@ -85,7 +85,7 @@ namespace {
+         return src;
+     }
+ 
+-    buffer *find_cached_buffer(waydroid_hwc_composer_device_1 *pdev, const buffer_metadata &metadata, buffer_handle_t handle) {
++    std::shared_ptr<buffer> find_cached_buffer(waydroid_hwc_composer_device_1 *pdev, const buffer_metadata &metadata, buffer_handle_t handle) {
+         auto it = pdev->display->buffer_map.find(handle);
+         if (it != pdev->display->buffer_map.end()) {
+             /* FIXME We can't be sure that our cached buffer actually refers to the buffer corresponding to the given handle
+@@ -94,13 +94,13 @@ namespace {
+             if (it->second->metadata != metadata) {
+                 pdev->display->buffer_map.erase(it);
+             } else {
+-                return it->second.get();
++                return it->second;
+             }
+         }
+         return nullptr;
+     }
+ 
+-    buffer *get_wl_buffer(waydroid_hwc_composer_device_1 *pdev, hwc_layer_1_t *layer, size_t pos) {
++    std::shared_ptr<buffer> get_wl_buffer(waydroid_hwc_composer_device_1 *pdev, hwc_layer_1_t *layer, size_t pos) {
+         if (!layer->handle) {
+             ALOGE("cannot create a wayland buffer for a null handle");
+             return nullptr;
+@@ -108,7 +108,7 @@ namespace {
+ 
+         const auto& gralloc_handler = pdev->gralloc_handler;
+         auto metadata = gralloc_handler.get_buffer_metadata(pdev->display, layer, pos);
+-        buffer *buf = find_cached_buffer(pdev, metadata, layer->handle);
++        std::shared_ptr<buffer> buf = find_cached_buffer(pdev, metadata, layer->handle);
+ 
+         if (!buf) {
+             std::unique_ptr<buffer> result;
+@@ -122,11 +122,11 @@ namespace {
+             }
+             auto emplace_result = pdev->display->buffer_map.emplace(layer->handle, std::move(result));
+             assert(emplace_result.second);
+-            buf = emplace_result.first->second.get();
++            buf = emplace_result.first->second;
+         }
+ 
+         if (buf->isShm)
+-            gralloc_handler.update_shm_buffer(pdev->display, buf);
++            gralloc_handler.update_shm_buffer(pdev->display, buf.get());
+         return buf;
+     }
+ 
+@@ -337,7 +337,7 @@ static void apply_surface_damage(hwc_layer_1 *hwc_layer, surface_context &surfac
+     });
+ }
+ 
+-static int apply_hwc_layer_to_surface_context(waydroid_hwc_composer_device_1 *pdev, hwc_layer_1 *hwc_layer, size_t hwc_layer_index, surface_context &surface_context, buffer *buf = nullptr) {
++static int apply_hwc_layer_to_surface_context(waydroid_hwc_composer_device_1 *pdev, hwc_layer_1 *hwc_layer, size_t hwc_layer_index, surface_context &surface_context, std::shared_ptr<buffer> buf = nullptr) {
+     constexpr int acquireWarningMS = 100;
+     int res = -1;
+ 
+@@ -352,7 +352,7 @@ static int apply_hwc_layer_to_surface_context(waydroid_hwc_composer_device_1 *pd
+     // TODO: Implement per-hwc_layer explicit synchronization
+     hwc_layer->releaseFenceFd = -1;
+ 
+-    surface_context.attach_buffer(*buf);
++    surface_context.attach_buffer(buf, pdev->display->released_buffers);
+     apply_surface_damage(hwc_layer, surface_context);
+     surface_context.set_buffer_transform(hwc_transform_to_buffer_transform(hwc_layer->transform));
+     // Scaling can only be supported correctly with wp_viewport
+@@ -384,7 +384,7 @@ out:
+ }
+ 
+ int apply_hwc_layer_to_window(waydroid_hwc_composer_device_1 *pdev, hwc_layer_1 *hwc_layer, size_t hwc_layer_index, window *window) {
+-    buffer *buf = get_wl_buffer(pdev, hwc_layer, hwc_layer_index);
++    std::shared_ptr<buffer> buf = get_wl_buffer(pdev, hwc_layer, hwc_layer_index);
+     if (!buf) {
+         ALOGE("Failed to get wayland buffer");
+         if (hwc_layer->acquireFenceFd != -1) {
+@@ -421,7 +421,7 @@ int apply_hwc_layer_to_window(waydroid_hwc_composer_device_1 *pdev, hwc_layer_1
+         wp_presentation_feedback_add_listener(feedback,&feedback_listener, pdev);
+     }
+ 
+-    window->last_layer_buffer = buf;
++    window->last_layer_buffer = buf.get();
+ 
+     // Snapshot buffer should be detached by now, clean up
+     window->snapshot_buffer = nullptr;
+@@ -480,6 +480,8 @@ static int hwc_set(struct hwc_composer_device_1* dev,size_t numDisplays,
+         wl_surface_commit(window->surface);
+     }
+     wl_display_flush(pdev->display->display);
++    // The surfaces show their new buffers now
++    pdev->display->released_buffers.clear();
+ 
+     sw_sync_timeline_inc(pdev->timeline_fd, 1);
+     contents->retireFenceFd = sw_sync_fence_create(pdev->timeline_fd, "hwc_contents_release", ++pdev->next_sync_point);
+@@ -864,7 +866,7 @@ void subsurface_cursor_handler::clear_previous_subsurface_if_needed(waydroid_hwc
+ 
+         assert(window_it->second->layers.size() == 2);
+         auto &last_layer = window_it->second->layers[window_it->second->layers.size() - 1];
+-        wl_surface_attach(last_layer.surface, nullptr, 0, 0);
++        last_layer.detach_buffer(pdev->display->released_buffers);
+         wl_surface_commit(last_layer.surface);
+     }
+     window_key = {};
+diff --git a/hwcomposer/modes/multi-window.cpp b/hwcomposer/modes/multi-window.cpp
+index dd278ae..880de05 100644
+--- a/hwcomposer/modes/multi-window.cpp
++++ b/hwcomposer/modes/multi-window.cpp
+@@ -372,7 +372,7 @@ int multi_window_mode::post_processing(waydroid_hwc_composer_device_1 *pdev, hwc
+         if (window->lastLayer == 0)
+             continue;
+         for (int l = window->lastLayer; l < window->attached_layers && l < (int)window->layers.size(); ++l) {
+-            wl_surface_attach(window->layers[l].surface, nullptr, 0, 0);
++            window->layers[l].detach_buffer(pdev->display->released_buffers);
+             wl_surface_commit(window->layers[l].surface);
+         }
+         window->attached_layers = window->lastLayer;
+diff --git a/hwcomposer/modes/waydroid_mode.cpp b/hwcomposer/modes/waydroid_mode.cpp
+index a4a214a..e280ecc 100644
+--- a/hwcomposer/modes/waydroid_mode.cpp
++++ b/hwcomposer/modes/waydroid_mode.cpp
+@@ -40,7 +40,7 @@ void neutralize_remaining_subsurfaces(waydroid_hwc_composer_device_1 *pdev) {
+             continue;
+         // Neutralize unused surfaces
+         for (size_t l = window->lastLayer; l < window->layers.size(); ++l) {
+-            wl_surface_attach(window->layers[l].surface, nullptr, 0, 0);
++            window->layers[l].detach_buffer(pdev->display->released_buffers);
+             wl_surface_commit(window->layers[l].surface);
+         }
+     }
+diff --git a/hwcomposer/wayland-hwc.cpp b/hwcomposer/wayland-hwc.cpp
+index 7a731aa..0ecea48 100644
+--- a/hwcomposer/wayland-hwc.cpp
++++ b/hwcomposer/wayland-hwc.cpp
+@@ -114,7 +114,7 @@ void snapshot_inactive_app_window(struct display *display, struct window *window
+ 
+     egl_render_to_pixels(display, window->snapshot_buffer.get());
+ 
+-    wl_surface_attach(surface, window->snapshot_buffer->wl_buffer, 0, 0);
++    window->layers[0].attach_buffer(window->snapshot_buffer, display->released_buffers);
+     wl_surface_damage(surface, 0, 0, INT32_MAX, INT32_MAX);
+     wl_surface_commit(surface);
+ 
+@@ -343,8 +343,18 @@ BufferTransform hwc_transform_to_buffer_transform(uint32_t hwc_transform) {
+     }
+ }
+ 
+-void surface_context::attach_buffer(buffer& buf) {
+-    wl_surface_attach(surface, buf.wl_buffer, 0, 0);
++void surface_context::attach_buffer(std::shared_ptr<buffer> buf, std::vector<std::shared_ptr<buffer>> &released) {
++    wl_surface_attach(surface, buf->wl_buffer, 0, 0);
++    if (attached && attached != buf)
++        released.push_back(std::move(attached));
++    attached = std::move(buf);
++}
++
++void surface_context::detach_buffer(std::vector<std::shared_ptr<buffer>> &released) {
++    wl_surface_attach(surface, nullptr, 0, 0);
++    if (attached)
++        released.push_back(std::move(attached));
++    attached = nullptr;
+ }
+ 
+ void surface_context::damage_surface(int32_t x, int32_t y, int32_t width, int32_t height) {
+@@ -675,7 +685,8 @@ surface_context::~surface_context() {
+     if (surface)
+         wl_surface_destroy(surface);
+ }
+-surface_context::surface_context(surface_context&& other) : surface(other.surface), viewport(other.viewport) {
++surface_context::surface_context(surface_context&& other) : surface(other.surface), viewport(other.viewport),
++        attached(std::move(other.attached)) {
+     other.surface = nullptr;
+     other.viewport = nullptr;
+ }
+@@ -687,6 +698,7 @@ surface_context& surface_context::operator=(surface_context&& rhs) {
+ 
+     surface = rhs.surface;
+     viewport = rhs.viewport;
++    attached = std::move(rhs.attached);
+ 
+     rhs.surface = nullptr;
+     rhs.viewport = nullptr;
+diff --git a/hwcomposer/wayland-hwc.h b/hwcomposer/wayland-hwc.h
+index b58e71e..aad77b1 100644
+--- a/hwcomposer/wayland-hwc.h
++++ b/hwcomposer/wayland-hwc.h
+@@ -153,6 +153,12 @@ BufferTransform hwc_transform_to_buffer_transform(uint32_t hwc_transform);
+ struct surface_context {
+     struct wl_surface *surface;
+     struct wp_viewport *viewport;
++    // The buffer the surface shows. The cache (display::buffer_map) drops
++    // its buffers at every geometry change; a surface keeps its own until
++    // it gets another one: the window of a task Android no longer draws
++    // (alien windows) keeps its last frame, also for the compositor's
++    // covers, which draw it again from the buffer.
++    std::shared_ptr<buffer> attached;
+ 
+     surface_context() = default;
+     surface_context(wl_surface *surface, wp_viewport *viewport);
+@@ -161,7 +167,10 @@ struct surface_context {
+     surface_context(surface_context &&other);
+     surface_context &operator=(surface_context &&rhs);
+ 
+-    void attach_buffer(buffer& buf);
++    // The buffer shown before goes into released, which is emptied once
++    // the new one is committed (hwc_set)
++    void attach_buffer(std::shared_ptr<buffer> buf, std::vector<std::shared_ptr<buffer>> &released);
++    void detach_buffer(std::vector<std::shared_ptr<buffer>> &released);
+     void damage_surface(int32_t x, int32_t y, int32_t width, int32_t height);
+     void set_buffer_transform(BufferTransform transform);
+     void set_buffer_scale(double scale);
+@@ -222,7 +231,7 @@ struct window {
+ 
+     std::vector<layer> layers;
+ 
+-    std::unique_ptr<buffer> snapshot_buffer;
++    std::shared_ptr<buffer> snapshot_buffer;
+ 
+     std::string appID;
+     std::string taskID;
+@@ -401,7 +410,10 @@ struct display {
+     std::map<uint32_t, std::string> layer_names;
+     std::map<uint32_t, struct handleExt> layer_handles_ext;
+     struct handleExt target_layer_handle_ext;
+-    std::unordered_map<buffer_handle_t, std::unique_ptr<buffer>> buffer_map;
++    std::unordered_map<buffer_handle_t, std::shared_ptr<buffer>> buffer_map;
++    // Buffers a surface showed until this hwc_set: destroyed after the
++    // surfaces are committed with their new ones (surface_context)
++    std::vector<std::shared_ptr<buffer>> released_buffers;
+     // Each buffer's own description from the gralloc mapper, by handle, with
+     // the buffer's id to notice a handle reused for another buffer
+     // (gralloc_handler.cpp)
+-- 
+2.53.0
+

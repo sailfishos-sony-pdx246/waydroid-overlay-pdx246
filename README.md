@@ -37,8 +37,9 @@ loaded section; only its build ID differs.
 
 The changes in `patches/` come from the Sailfish OS port for the Nothing
 Phone (3a): [sfosasteroids/android_hardware_waydroid](https://github.com/sfosasteroids/android_hardware_waydroid)
-(branch `sailfish-alien`) and its overlay's lineage-sdk patches. The parts
-are built from source here.
+(branch `sailfish-alien`) and its overlay's lineage-sdk patches;
+`patches/hardware-waydroid` from 0022 on are this port's. The parts are
+built from source here.
 
 ## License
 
