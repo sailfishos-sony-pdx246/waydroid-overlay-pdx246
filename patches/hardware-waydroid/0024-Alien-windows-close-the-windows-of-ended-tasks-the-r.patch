@@ -1,0 +1,286 @@
+From 2acd36fa961a805a8be5b2c8fbeee36b3aa85991 Mon Sep 17 00:00:00 2001
+From: Johannes Meyer zum Alten Borgloh <code@jzab.de>
+Date: Fri, 11 Dec 2026 13:06:14 +0100
+Subject: [PATCH 24/24] Alien windows: close the windows of ended tasks the
+ recents hide
+
+taskExists asked ActivityTaskManager.getTaskBounds, which also finds a
+task that ended and stays in Android's recent apps, with a freeform
+task's last bounds. That keeps the window of an ended task that the
+recents screen shows, which moveTaskToFront starts again, as intended;
+but also that of one excluded from the recent apps, such as the
+package installer's dialogs. The recents screen never shows such a
+task once it ended, and Android drops it only when the next task is
+added: after an app was installed, the dialog's window stayed until
+the user closed it or another task started.
+
+taskExists now takes WayDroidService's answer (IPlatform.taskExists,
+from this port's lineage-sdk: an activity in the hierarchy, or one of
+the recent apps the recents screen shows), after getTaskBounds, which
+stays as the quick answer for a task gone entirely. Without the
+service, or on an error, the task is kept as before. The IPlatform
+client gets the method; the service is looked up under a lock, and
+again after its process ended. The 1.1 interface's text says what
+taskExists answers.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ interfaces/task/1.0/default/WaydroidTask.cpp  | 42 ++++++++++---
+ interfaces/task/1.0/default/WaydroidTask.h    |  5 ++
+ .../default/binder-interfaces/IPlatform.cpp   | 63 +++++++++++++++++++
+ .../android/app/IActivityTaskManager.h        |  3 +-
+ .../include/lineageos/waydroid/BpPlatform.h   |  1 +
+ .../include/lineageos/waydroid/IPlatform.h    |  4 ++
+ interfaces/task/1.1/IWaydroidTask.hal         | 12 ++--
+ 7 files changed, 116 insertions(+), 14 deletions(-)
+
+diff --git a/interfaces/task/1.0/default/WaydroidTask.cpp b/interfaces/task/1.0/default/WaydroidTask.cpp
+index 5b38f6e..42c6502 100644
+--- a/interfaces/task/1.0/default/WaydroidTask.cpp
++++ b/interfaces/task/1.0/default/WaydroidTask.cpp
+@@ -95,13 +95,43 @@ Return<void> WaydroidTask::moveTaskToFront(uint32_t taskID) {
+     return Void();
+ }
+ 
++sp<IPlatform> WaydroidTask::platform() {
++    std::lock_guard<std::mutex> lock(mPlatformLock);
++    if (mPlatform == nullptr) {
++        sp<IBinder> binderPlatform = android::defaultServiceManager()->getService(android::String16("waydroidplatform"));
++        if (binderPlatform != nullptr)
++            mPlatform = android::interface_cast<IPlatform>(binderPlatform);
++    }
++    return mPlatform;
++}
++
+ Return<bool> WaydroidTask::taskExists(uint32_t taskID) {
+     int32_t left, top, right, bottom;
+     sp<IActivityTaskManager> atm = activityTaskManager();
+     // Without the window manager nothing can be said: keep the task
+     if (atm == nullptr || !atm->getTaskBounds(taskID, &left, &top, &right, &bottom).isOk())
+         return true;
+-    return right > left && bottom > top;
++    // Neither in the window hierarchy nor in the recent apps
++    if (right <= left || bottom <= top)
++        return false;
++    // getTaskBounds also finds a task that ended and stays in the recent apps (with the last
++    // bounds of a freeform task), also one excluded from them, such as the package installer's
++    // dialogs, which Android's recents screen does not show. WayDroidService tells (the Sailfish
++    // OS port's lineage-sdk); without it, such a task counts as existing.
++    sp<IPlatform> platformService = platform();
++    if (platformService == nullptr)
++        return true;
++    bool exists = true;
++    android::binder::Status status = platformService->taskExists(taskID, &exists);
++    if (!status.isOk()) {
++        if (status.transactionError() == android::DEAD_OBJECT) {
++            std::lock_guard<std::mutex> lock(mPlatformLock);
++            if (mPlatform == platformService)
++                mPlatform = nullptr;
++        }
++        return true;
++    }
++    return exists;
+ }
+ 
+ // WindowConfiguration.WINDOWING_MODE_UNDEFINED, ACTIVITY_TYPE_HOME
+@@ -126,13 +156,9 @@ Return<void> WaydroidTask::showHome() {
+ 
+ Return<void> WaydroidTask::getAppName(const hidl_string& packageName, getAppName_cb _hidl_cb) {
+     android::String16 AppName;
+-    if (mPlatform == nullptr) {
+-        sp<IBinder> binderPlatform = android::defaultServiceManager()->getService(android::String16("waydroidplatform"));
+-        if (binderPlatform != nullptr)
+-            mPlatform = android::interface_cast<IPlatform>(binderPlatform);
+-    }
+-    if (mPlatform != nullptr)
+-        mPlatform->getAppName(android::String16(packageName.c_str()), &AppName);
++    sp<IPlatform> platformService = platform();
++    if (platformService != nullptr)
++        platformService->getAppName(android::String16(packageName.c_str()), &AppName);
+     android::String8 AppName8(AppName);
+ #if __ANDROID_API__ >= 34
+     const char* OutAppName = AppName8.c_str();
+diff --git a/interfaces/task/1.0/default/WaydroidTask.h b/interfaces/task/1.0/default/WaydroidTask.h
+index 8857187..e576e06 100644
+--- a/interfaces/task/1.0/default/WaydroidTask.h
++++ b/interfaces/task/1.0/default/WaydroidTask.h
+@@ -16,6 +16,8 @@
+ 
+ #pragma once
+ 
++#include <mutex>
++
+ #include <binder/IBinder.h>
+ #include <binder/IServiceManager.h>
+ #include <vendor/waydroid/task/1.1/IWaydroidTask.h>
+@@ -58,6 +60,9 @@ struct WaydroidTask : public ::vendor::waydroid::task::V1_1::IWaydroidTask {
+   private:
+     sp<IActivityTaskManager> activityTaskManager();
+     sp<IActivityTaskManager> mActivityTaskManager;
++    // WayDroidService, looked up once; again after its process ended
++    sp<IPlatform> platform();
++    std::mutex mPlatformLock;
+     sp<IPlatform> mPlatform;
+ };
+ 
+diff --git a/interfaces/task/1.0/default/binder-interfaces/IPlatform.cpp b/interfaces/task/1.0/default/binder-interfaces/IPlatform.cpp
+index f2fe041..d7412ac 100644
+--- a/interfaces/task/1.0/default/binder-interfaces/IPlatform.cpp
++++ b/interfaces/task/1.0/default/binder-interfaces/IPlatform.cpp
+@@ -15,6 +15,10 @@ IMPLEMENT_META_INTERFACE(Platform, "lineageos.waydroid.IPlatform")
+   return ::android::binder::Status::fromStatusT(::android::UNKNOWN_TRANSACTION);
+ }
+ 
++::android::binder::Status IPlatformDefault::taskExists(int32_t, bool* ) {
++  return ::android::binder::Status::fromStatusT(::android::UNKNOWN_TRANSACTION);
++}
++
+ }  // namespace waydroid
+ 
+ }  // namespace lineageos
+@@ -63,6 +67,39 @@ BpPlatform::BpPlatform(const ::android::sp<::android::IBinder>& _aidl_impl)
+   return _aidl_status;
+ }
+ 
++::android::binder::Status BpPlatform::taskExists(int32_t taskId, bool* _aidl_return) {
++  ::android::Parcel _aidl_data;
++  ::android::Parcel _aidl_reply;
++  ::android::status_t _aidl_ret_status = ::android::OK;
++  ::android::binder::Status _aidl_status;
++  _aidl_ret_status = _aidl_data.writeInterfaceToken(getInterfaceDescriptor());
++  if (((_aidl_ret_status) != (::android::OK))) {
++    goto _aidl_error;
++  }
++  _aidl_ret_status = _aidl_data.writeInt32(taskId);
++  if (((_aidl_ret_status) != (::android::OK))) {
++    goto _aidl_error;
++  }
++  _aidl_ret_status = remote()->transact(::android::IBinder::FIRST_CALL_TRANSACTION + 13 /* taskExists */, _aidl_data, &_aidl_reply);
++  if (((_aidl_ret_status) != (::android::OK))) {
++    goto _aidl_error;
++  }
++  _aidl_ret_status = _aidl_status.readFromParcel(_aidl_reply);
++  if (((_aidl_ret_status) != (::android::OK))) {
++    goto _aidl_error;
++  }
++  if (!_aidl_status.isOk()) {
++    return _aidl_status;
++  }
++  _aidl_ret_status = _aidl_reply.readBool(_aidl_return);
++  if (((_aidl_ret_status) != (::android::OK))) {
++    goto _aidl_error;
++  }
++  _aidl_error:
++  _aidl_status.setFromStatusT(_aidl_ret_status);
++  return _aidl_status;
++}
++
+ }  // namespace waydroid
+ 
+ }  // namespace lineageos
+@@ -102,6 +139,32 @@ namespace waydroid {
+     }
+   }
+   break;
++  case ::android::IBinder::FIRST_CALL_TRANSACTION + 13 /* taskExists */:
++  {
++    int32_t in_taskId;
++    bool _aidl_return;
++    if (!(_aidl_data.checkInterface(this))) {
++      _aidl_ret_status = ::android::BAD_TYPE;
++      break;
++    }
++    _aidl_ret_status = _aidl_data.readInt32(&in_taskId);
++    if (((_aidl_ret_status) != (::android::OK))) {
++      break;
++    }
++    ::android::binder::Status _aidl_status(taskExists(in_taskId, &_aidl_return));
++    _aidl_ret_status = _aidl_status.writeToParcel(_aidl_reply);
++    if (((_aidl_ret_status) != (::android::OK))) {
++      break;
++    }
++    if (!_aidl_status.isOk()) {
++      break;
++    }
++    _aidl_ret_status = _aidl_reply->writeBool(_aidl_return);
++    if (((_aidl_ret_status) != (::android::OK))) {
++      break;
++    }
++  }
++  break;
+   default:
+   {
+     _aidl_ret_status = ::android::BBinder::onTransact(_aidl_code, _aidl_data, _aidl_reply, _aidl_flags);
+diff --git a/interfaces/task/1.0/default/binder-interfaces/include/android/app/IActivityTaskManager.h b/interfaces/task/1.0/default/binder-interfaces/include/android/app/IActivityTaskManager.h
+index 6c19e53..bcde209 100644
+--- a/interfaces/task/1.0/default/binder-interfaces/include/android/app/IActivityTaskManager.h
++++ b/interfaces/task/1.0/default/binder-interfaces/include/android/app/IActivityTaskManager.h
+@@ -18,7 +18,8 @@ public:
+   virtual ::android::binder::Status setFocusedTask(int32_t taskId) = 0;
+   virtual ::android::binder::Status removeTask(int32_t taskId, bool* _aidl_return) = 0;
+   virtual ::android::binder::Status removeAllVisibleRecentTasks() = 0;
+-  // getTaskBounds(int taskId): empty for a task not in the hierarchy
++  // getTaskBounds(int taskId): empty for a task neither in the hierarchy nor in the recent
++  // apps; for one in the recent apps only, its last bounds if it was freeform
+   virtual ::android::binder::Status getTaskBounds(int32_t taskId, int32_t* left, int32_t* top, int32_t* right, int32_t* bottom) = 0;
+   // startActivityFromRecents(int taskId, in Bundle options), options null
+   virtual ::android::binder::Status startActivityFromRecents(int32_t taskId, int32_t* _aidl_return) = 0;
+diff --git a/interfaces/task/1.0/default/binder-interfaces/include/lineageos/waydroid/BpPlatform.h b/interfaces/task/1.0/default/binder-interfaces/include/lineageos/waydroid/BpPlatform.h
+index f4481ea..8fd9b6b 100644
+--- a/interfaces/task/1.0/default/binder-interfaces/include/lineageos/waydroid/BpPlatform.h
++++ b/interfaces/task/1.0/default/binder-interfaces/include/lineageos/waydroid/BpPlatform.h
+@@ -15,6 +15,7 @@ public:
+   explicit BpPlatform(const ::android::sp<::android::IBinder>& _aidl_impl);
+   virtual ~BpPlatform() = default;
+   ::android::binder::Status getAppName(const ::android::String16& packageName, ::android::String16* _aidl_return) override;
++  ::android::binder::Status taskExists(int32_t taskId, bool* _aidl_return) override;
+ };  // class BpPlatform
+ 
+ }  // namespace waydroid
+diff --git a/interfaces/task/1.0/default/binder-interfaces/include/lineageos/waydroid/IPlatform.h b/interfaces/task/1.0/default/binder-interfaces/include/lineageos/waydroid/IPlatform.h
+index 979566a..5edabee 100644
+--- a/interfaces/task/1.0/default/binder-interfaces/include/lineageos/waydroid/IPlatform.h
++++ b/interfaces/task/1.0/default/binder-interfaces/include/lineageos/waydroid/IPlatform.h
+@@ -15,12 +15,16 @@ class IPlatform : public ::android::IInterface {
+ public:
+   DECLARE_META_INTERFACE(Platform)
+   virtual ::android::binder::Status getAppName(const ::android::String16& packageName, ::android::String16* _aidl_return) = 0;
++  // taskExists(int taskId), transaction 13: whether the task has an activity, or is one of the
++  // recent apps that Android's recents screen shows (the Sailfish OS port's WayDroidService)
++  virtual ::android::binder::Status taskExists(int32_t taskId, bool* _aidl_return) = 0;
+ };  // class IPlatform
+ 
+ class IPlatformDefault : public IPlatform {
+ public:
+   ::android::IBinder* onAsBinder() override;
+   ::android::binder::Status getAppName(const ::android::String16& packageName, ::android::String16* _aidl_return) override;
++  ::android::binder::Status taskExists(int32_t taskId, bool* _aidl_return) override;
+ 
+ };
+ 
+diff --git a/interfaces/task/1.1/IWaydroidTask.hal b/interfaces/task/1.1/IWaydroidTask.hal
+index 91ef0ef..4b16d75 100644
+--- a/interfaces/task/1.1/IWaydroidTask.hal
++++ b/interfaces/task/1.1/IWaydroidTask.hal
+@@ -37,11 +37,13 @@ interface IWaydroidTask extends @1.0::IWaydroidTask {
+     oneway moveTaskToFront(uint32_t taskID);
+ 
+     /**
+-     * Whether the task is in Android's window hierarchy. A task that ended
+-     * (its last activity finished, removed, process gone with it) is not;
+-     * one in the recent apps only is not either: starting the app makes a
+-     * new task. For a compositor that keeps the windows of tasks Android
+-     * does not draw.
++     * Whether the task has an activity in Android's window hierarchy, or is
++     * one of the recent apps that Android's recents screen shows: a task
++     * that ended there (its last activity finished, process gone with it)
++     * starts again with moveTaskToFront. A task removed, or one that ended
++     * and is excluded from the recent apps (the package installer's
++     * dialogs), is not. For a compositor that keeps the windows of tasks
++     * Android does not draw.
+      */
+     taskExists(uint32_t taskID) generates (bool exists);
+ 
+-- 
+2.53.0
+

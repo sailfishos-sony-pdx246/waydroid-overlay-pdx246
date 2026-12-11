@@ -1,0 +1,103 @@
+From 5188112565a20ade6981c86ae9a10b80aa8dd1bb Mon Sep 17 00:00:00 2001
+From: Johannes Meyer zum Alten Borgloh <code@jzab.de>
+Date: Fri, 11 Dec 2026 13:06:05 +0100
+Subject: [PATCH 3/3] WayDroidService: Tell whether a task still exists
+
+The task HAL's taskExists asked the window manager for the task's
+bounds, which also finds a task that ended and stays in the recent
+apps, with its last bounds if it was freeform. That includes a task
+excluded from the recent apps, such as the package installer's
+dialogs: Android's recents screen shows one only while it is the most
+recent task and on a display, so never once it ended, and Android
+drops it only when the next task is added. A compositor that keeps
+the windows of ended tasks kept the dialog's window after an app was
+installed, until another task started.
+
+Add taskExists(int taskId) to IPlatform, transaction 14: whether the
+task has an activity in the window hierarchy (getTasks), or is one of
+the recent apps that the recents screen shows (getRecentTasks with
+RECENT_IGNORE_UNAVAILABLE, as the launcher asks). The calling identity
+is cleared, so the answer does not depend on who asks; on an error the
+task is kept.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: I79f6501ab207a3173bfeb67d2b59182cbe8fb8f0
+---
+ .../platform/internal/WayDroidService.java    | 32 +++++++++++++++++++
+ .../java/lineageos/waydroid/IPlatform.aidl    |  6 ++++
+ 2 files changed, 38 insertions(+)
+
+diff --git a/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java b/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
+index 89191c7..168e0a8 100644
+--- a/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
++++ b/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
+@@ -16,6 +16,8 @@
+ 
+ package org.lineageos.platform.internal;
+ 
++import android.app.ActivityManager;
++import android.app.ActivityTaskManager;
+ import android.app.Notification;
+ import android.app.PendingIntent;
+ import android.annotation.NonNull;
+@@ -30,6 +32,7 @@ import android.content.pm.PackageInstaller;
+ import android.content.pm.PackageManager;
+ import android.content.pm.PackageManager.NameNotFoundException;
+ import android.content.pm.ResolveInfo;
++import android.os.Binder;
+ import android.os.Bundle;
+ import android.os.IBinder;
+ import android.os.Parcelable;
+@@ -786,5 +789,34 @@ public class WayDroidService extends LineageSystemService {
+             }
+             return Platform.ERROR_UNDEFINED;
+         }
++
++        @Override
++        public boolean taskExists(int taskId) {
++            // Android's own view of the tasks, whoever asks (the task HAL runs as system)
++            final long token = Binder.clearCallingIdentity();
++            try {
++                final ActivityTaskManager atm = ActivityTaskManager.getInstance();
++                for (ActivityManager.RunningTaskInfo info : atm.getTasks(Integer.MAX_VALUE)) {
++                    if (info.taskId == taskId)
++                        return true;
++                }
++                // A task that ended stays in the recent apps, whose screen starts the app
++                // again in it. One excluded from them (the package installer's dialogs) is
++                // shown there only while it is the most recent task and still on a display.
++                for (ActivityManager.RecentTaskInfo info : atm.getRecentTasks(Integer.MAX_VALUE,
++                        ActivityManager.RECENT_IGNORE_UNAVAILABLE,
++                        ActivityManager.getCurrentUser())) {
++                    if (info.taskId == taskId)
++                        return true;
++                }
++                return false;
++            } catch (RuntimeException e) {
++                // Nothing can be said: keep the task
++                Log.w(TAG, "taskExists(" + taskId + "): " + e);
++                return true;
++            } finally {
++                Binder.restoreCallingIdentity(token);
++            }
++        }
+     };
+ }
+diff --git a/sdk/src/java/lineageos/waydroid/IPlatform.aidl b/sdk/src/java/lineageos/waydroid/IPlatform.aidl
+index c602efa..1e2cf42 100644
+--- a/sdk/src/java/lineageos/waydroid/IPlatform.aidl
++++ b/sdk/src/java/lineageos/waydroid/IPlatform.aidl
+@@ -35,4 +35,10 @@ interface IPlatform {
+     void settingsPutInt(int mode, String key, int value);
+     int settingsGetInt(int mode, String key);
+     String launchIntent(String action, String uri);
++
++    // Whether the task has an activity in Android's window hierarchy, or is one of the recent
++    // apps that Android's recents screen shows. A task that ended and is excluded from the
++    // recent apps (the package installer's dialogs) is not. For the task HAL's taskExists, which
++    // a compositor that keeps the windows of tasks Android does not draw asks.
++    boolean taskExists(int taskId);
+ }
+-- 
+2.53.0
+
