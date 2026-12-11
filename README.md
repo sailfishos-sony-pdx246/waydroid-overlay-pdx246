@@ -30,8 +30,10 @@ Waydroid's projects:
 
 `patches/hardware-waydroid` and `patches/lineage-sdk` hold the changes to
 Waydroid's display driver and task HAL and to LineageOS's platform
-library. With unchanged sources the built display driver equals the
-image's in every loaded section; only its build ID differs.
+library. The display driver's and the task HAL's are also the branch
+`pdx246-alien` of [sailfishos-sony-pdx246/android_hardware_waydroid](https://github.com/sailfishos-sony-pdx246/android_hardware_waydroid).
+With unchanged sources the built display driver equals the image's in
+every loaded section; only its build ID differs.
 
 ## Credits
 
