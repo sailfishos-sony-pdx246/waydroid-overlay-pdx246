@@ -13,7 +13,7 @@ images therefore never runs these parts on them; they need a new build.
 | `vendor/lib64/`, `system/system_ext/lib64/vendor.waydroid.task@1.1.so`, `system/bin/hw/vendor.waydroid.task@1.0-service` and its `.rc` | The task HAL at version 1.1 (resizing tasks, bringing them to the front, telling whether a task still exists), which the display driver uses |
 | `vendor/etc/vintf/manifest.xml` | The vendor image's VINTF manifest, with the task HAL at 1.1 |
 | `vendor/etc/permissions/sailfish-alien-windows.xml` | No picture-in-picture: Sailfish OS has no such window |
-| `system/framework/org.lineageos.platform.jar` | LineageOS's platform library with three changes: apps opened from Sailfish OS return to Android's home on Back at their first screen, notifications reach Sailfish OS as Android shows them (a conversation's messages, long texts, lines), and the task HAL learns whether Android's recent apps still show a task that ended, so that the window of a finished install dialog closes |
+| `system/framework/org.lineageos.platform.jar` | LineageOS's platform library with three changes: apps opened from Sailfish OS return to Android's home on Back at their first screen, notifications reach Sailfish OS as Android shows them (a conversation's messages, long texts, lines), and the task HAL learns whether Android still offers a way back to a task it does not draw (its recent apps show it), so that the package installer's windows close once it finished or another app came over it |
 
 Replacing `org.lineageos.platform.jar` makes Android's runtime set aside the
 precompiled code of that jar and of the system server's jars loaded after it,

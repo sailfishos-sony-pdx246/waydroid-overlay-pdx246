@@ -1,0 +1,75 @@
+From da489643d1053b8729d7c4a57d370ff855487cad Mon Sep 17 00:00:00 2001
+From: Johannes Meyer zum Alten Borgloh <code@jzab.de>
+Date: Sat, 12 Dec 2026 07:03:11 +0100
+Subject: [PATCH 4/4] WayDroidService: A hidden task excluded from recents has
+ ended
+
+taskExists counted every running task. The package installer's task
+runs on after "Open": the installed app's task comes over it, and its
+DeleteStagedFileOnResult waits for the install's result until the task
+comes to the front again, which nothing then brings it to. Android's
+recents screen does not show it either (an excluded task only while it
+is the most recent one). So a compositor that keeps the windows of tasks
+Android does not draw kept the installer's window.
+
+A running task that is excluded from the recent apps and not visible now
+counts only if the recents screen shows it, as for a task that ended.
+Leaving a pending install dialog therefore ends its window too: Android
+offers no way back to it but the download's notification, and it removes
+the task itself once its home screen is in front of it ("recent-task-
+trimmed").
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Change-Id: Ifca72f57cff21097e6e7602ff0a497c5cd8647c8
+---
+ .../platform/internal/WayDroidService.java        | 15 ++++++++++++++-
+ sdk/src/java/lineageos/waydroid/IPlatform.aidl    |  7 ++++---
+ 2 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java b/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
+index 168e0a8..a8d57a8 100644
+--- a/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
++++ b/lineage/lib/main/java/org/lineageos/platform/internal/WayDroidService.java
+@@ -797,8 +797,21 @@ public class WayDroidService extends LineageSystemService {
+             try {
+                 final ActivityTaskManager atm = ActivityTaskManager.getInstance();
+                 for (ActivityManager.RunningTaskInfo info : atm.getTasks(Integer.MAX_VALUE)) {
+-                    if (info.taskId == taskId)
++                    if (info.taskId != taskId)
++                        continue;
++                    // A running task that is excluded from the recent apps and not visible
++                    // counts only while the recents screen shows it (below): once another task
++                    // came over it, Android offers no way back to it, and once Android's home
++                    // came over it, Android soon removes it (trimmed from the recent tasks).
++                    // The package installer's task is one: after "Open" the installed app's
++                    // task comes over it, and it keeps an activity that waits for the
++                    // install's result until the task comes to the front again, which then
++                    // nothing brings it to.
++                    if (info.isVisible || info.baseIntent == null
++                            || (info.baseIntent.getFlags()
++                                    & Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS) == 0)
+                         return true;
++                    break;
+                 }
+                 // A task that ended stays in the recent apps, whose screen starts the app
+                 // again in it. One excluded from them (the package installer's dialogs) is
+diff --git a/sdk/src/java/lineageos/waydroid/IPlatform.aidl b/sdk/src/java/lineageos/waydroid/IPlatform.aidl
+index 1e2cf42..470f1a3 100644
+--- a/sdk/src/java/lineageos/waydroid/IPlatform.aidl
++++ b/sdk/src/java/lineageos/waydroid/IPlatform.aidl
+@@ -37,8 +37,9 @@ interface IPlatform {
+     String launchIntent(String action, String uri);
+ 
+     // Whether the task has an activity in Android's window hierarchy, or is one of the recent
+-    // apps that Android's recents screen shows. A task that ended and is excluded from the
+-    // recent apps (the package installer's dialogs) is not. For the task HAL's taskExists, which
+-    // a compositor that keeps the windows of tasks Android does not draw asks.
++    // apps that Android's recents screen shows. A task excluded from the recent apps (the package
++    // installer's dialogs) is not once it ended, nor while it runs hidden after another task
++    // came over it. For the task HAL's taskExists, which a compositor that keeps the windows of
++    // tasks Android does not draw asks.
+     boolean taskExists(int taskId);
+ }
+-- 
+2.53.0
+
